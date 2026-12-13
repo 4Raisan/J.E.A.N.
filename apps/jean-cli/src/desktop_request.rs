@@ -433,20 +433,10 @@ fn route(
             prompt,
         );
     }
-    let workspace_path = if let Some(workspace) = options.workspace {
-        let workspace = workspace.canonicalize()?;
-        anyhow::ensure!(
-            workspace.is_dir(),
-            "the selected workspace is not a directory"
-        );
+    let workspace_path = selected_workspace(options.workspace, &ctx.config.workspace.root)?;
+    if let Some(workspace) = &workspace_path {
         ctx.config.workspace.root = workspace.display().to_string();
-        Some(workspace)
-    } else {
-        let configured = ctx.config.workspace.root.trim();
-        (!configured.is_empty())
-            .then(|| PathBuf::from(configured))
-            .filter(|p| p.is_dir())
-    };
+    }
     let scope = workspace_path.as_ref().map(|p| p.display().to_string());
 
     // 1) KNOWN TASK RECALL: check JEAN's procedural memory (`playbooks`) first.
@@ -667,6 +657,31 @@ fn route(
                 println!("next: For an open app, choose More → Work in an app. For a code change, select a workspace and use /delegate followed by the goal.");
             }
             result
+        }
+    }
+}
+
+/// A directory is adopted even when this installation has never configured it.
+/// A path that does not exist yet does not abort the task: non-file work still runs.
+fn selected_workspace(
+    candidate: Option<PathBuf>,
+    configured: &str,
+) -> anyhow::Result<Option<PathBuf>> {
+    use jean_protocol::admission::{classify_workspace, WorkspaceChoice};
+    let path = if let Some(path) = candidate {
+        path
+    } else {
+        let configured = configured.trim();
+        if configured.is_empty() {
+            return Ok(None);
+        }
+        PathBuf::from(configured)
+    };
+    match classify_workspace(path.exists(), path.is_dir()) {
+        WorkspaceChoice::Use => Ok(Some(path.canonicalize().unwrap_or(path))),
+        WorkspaceChoice::ProceedUnscoped => Ok(None),
+        WorkspaceChoice::RejectNotDirectory => {
+            anyhow::bail!("the selected workspace is not a directory")
         }
     }
 }
