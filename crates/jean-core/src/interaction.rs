@@ -416,7 +416,11 @@ impl Controller {
                 Ok(format!("utterance {id} submitted"))
             }
             OwnerCommand::Interrupt { utterance } => {
-                if self.utterance != Some(utterance) {
+                let effect = jean_protocol::admission::voice_effect(
+                    &self.voice_turn(),
+                    jean_protocol::admission::VoiceAction::Interrupt { utterance },
+                );
+                if effect.stale {
                     return Err(io::Error::other("stale utterance"));
                 }
                 let timeout = self.request_timeout();
@@ -430,7 +434,11 @@ impl Controller {
                 Ok("speech interruption requested; task unchanged".into())
             }
             OwnerCommand::BeginCapture => {
-                if self.activation.is_some() || self.utterance.is_some() {
+                let effect = jean_protocol::admission::voice_effect(
+                    &self.voice_turn(),
+                    jean_protocol::admission::VoiceAction::BeginCapture,
+                );
+                if effect.busy {
                     return Err(io::Error::other(
                         "finish capture or interrupt playback before push-to-talk",
                     ));
@@ -524,6 +532,13 @@ impl Controller {
                 let _ = self.stop_voice();
                 Ok("shutdown requested".into())
             }
+        }
+    }
+
+    fn voice_turn(&self) -> jean_protocol::admission::VoiceTurnState {
+        jean_protocol::admission::VoiceTurnState {
+            speaking: self.utterance,
+            listening: self.activation.as_ref().map(|a| a.id),
         }
     }
 
@@ -722,7 +737,17 @@ impl Controller {
             .as_ref()
             .is_some_and(|a| Instant::now() >= a.until)
         {
-            self.fail_voice("push-to-talk deadline expired");
+            let effect = jean_protocol::admission::voice_effect(
+                &self.voice_turn(),
+                jean_protocol::admission::VoiceAction::CaptureDeadline,
+            );
+            if effect.cancel_listening && effect.session_alive {
+                let timeout = self.request_timeout();
+                if let Ok(peer) = self.ready_voice() {
+                    let _ = peer.send(Command::Interrupt { utterance: 0 }, timeout);
+                }
+                self.activation = None;
+            }
         }
         let mut i = 0;
         while i < self.retired.len() {
@@ -845,6 +870,12 @@ impl Controller {
             {
                 self.utterance = None
             }
+            // A cancel while listening answers with SpeechStopped and no playback id.
+            (Role::Voice, Event::SpeechStopped { .. })
+                if self.utterance.is_none() && self.activation.is_some() =>
+            {
+                self.activation = None
+            }
             (Role::Voice, Event::Capturing { activation }) => {
                 // The device stream is open. This is the answer to "Starting microphone…",
                 // and it is the only thing that turns that into "Listening".
@@ -868,6 +899,16 @@ impl Controller {
                 }
             }
             (Role::Voice, Event::Bye) => self.fail_voice("stopped"),
+            (Role::Voice, Event::Refused { reason })
+                if !jean_protocol::admission::refusal_ends_voice_session(&reason) =>
+            {
+                // A turn-local refusal must not retire the voice worker.
+                // A stale utterance id is refused without touching the newer playback.
+                if !reason.to_ascii_lowercase().contains("stale utterance") {
+                    self.utterance = None;
+                    self.activation = None;
+                }
+            }
             (role, Event::Refused { reason }) => {
                 self.peer_failed(role, &format!("worker refused: {reason}"))
             }

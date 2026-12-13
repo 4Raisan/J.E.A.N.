@@ -487,25 +487,61 @@ impl Worker {
     }
 
     fn interrupt(&mut self, id: u64, utterance: u64) -> io::Result<()> {
-        if let Some(speaking) = self.speaking.as_ref() {
-            if speaking.utterance == utterance {
+        use jean_protocol::admission::{voice_effect, VoiceAction, VoiceTurnState};
+        let effect = voice_effect(
+            &VoiceTurnState {
+                speaking: self.speaking.as_ref().map(|s| s.utterance),
+                listening: self.ptt.activation(),
+            },
+            VoiceAction::Interrupt { utterance },
+        );
+        if effect.cancel_speech {
+            if let Some(speaking) = self.speaking.as_ref() {
                 speaking.cancel.cancel();
                 self.interrupt_reply = Some(id);
                 return Ok(());
             }
         }
-        if utterance == self.last_utterance {
+        if effect.cancel_listening {
+            if let Some(activation) = self.ptt.activation() {
+                self.capture_cancel.cancel();
+                self.abort_capture(activation, "capture cancelled".into())?;
+            }
+            return self.reply(id, Event::SpeechStopped { utterance });
+        }
+        // The utterance already finished. Confirming that is not a session failure,
+        // and it must not be able to stop a newer one (that case is `stale` above).
+        if self.speaking.is_none() && utterance == self.last_utterance && utterance != 0 {
             return self.reply(id, Event::SpeechStopped { utterance });
         }
         self.refused(id, "stale utterance interruption")
     }
 
     fn begin_capture(&mut self, id: u64, activation: u64) -> io::Result<()> {
+        use jean_protocol::admission::{voice_effect, VoiceAction, VoiceTurnState};
         if !self.engine_ready {
             return self.refused(id, "voice is not configured");
         }
-        if self.speaking.is_some() {
-            return self.refused(id, "playback is active; interrupt before push-to-talk");
+        let effect = voice_effect(
+            &VoiceTurnState {
+                speaking: self.speaking.as_ref().map(|s| s.utterance),
+                listening: self.ptt.activation(),
+            },
+            VoiceAction::BeginCapture,
+        );
+        // Talk-over: stop the utterance that is playing, answer its request so the
+        // owner does not time the session out, then open the microphone.
+        if effect.cancel_speech {
+            if let Some(speaking) = self.speaking.take() {
+                speaking.cancel.cancel();
+                self.interrupt_reply = None;
+                self.reply(
+                    speaking.request,
+                    Event::SpeechStopped {
+                        utterance: speaking.utterance,
+                    },
+                )?;
+            }
         }
         let timeout = self.config.as_ref().unwrap().capture_timeout_ms;
         if let Err(error) =
