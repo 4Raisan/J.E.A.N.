@@ -643,7 +643,10 @@ fn route(
                 crate::phase2::DoOptions {
                     goal: plan_goal,
                     yes: false,
-                    prompt_each: true,
+                    // The operator already stated the task. A prompt per step is how
+                    // those prompts get missed while a voice turn is in flight, and
+                    // how the task then dies. The run is covered once.
+                    prompt_each: false,
                 },
                 prompt,
                 cancel,
