@@ -4,6 +4,7 @@
 //! FFI, and no process management. It exists so that the state machine, the
 //! configuration schema and the redaction rules can be tested in isolation.
 
+pub mod admission;
 pub mod config;
 pub mod error;
 pub mod event;
