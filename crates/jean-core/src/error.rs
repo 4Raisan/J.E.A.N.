@@ -136,6 +136,15 @@ pub enum CoreError {
     /// ran, nothing was stored, and the reason names what to type instead.
     #[error("{reason}")]
     Memory { reason: String },
+
+    /// A concrete goal was recognized, and this worker cannot finish it.
+    ///
+    /// Distinct from a step that ran and failed. The covered planner must not
+    /// replace this with a different success: the goal was already specific,
+    /// and a plan that happens to exit cleanly would hide the work that was
+    /// not done.
+    #[error("{reason}")]
+    UnfinishedConcrete { reason: String },
 }
 
 pub type Result<T> = std::result::Result<T, CoreError>;

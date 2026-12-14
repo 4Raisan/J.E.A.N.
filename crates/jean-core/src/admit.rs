@@ -40,6 +40,12 @@ pub fn try_concrete(
     let workspace = workspace_dir(ctx);
     let scope = workspace.as_ref().map(|p| p.display().to_string());
     if let Some(matched) = playbooks::match_known_task(ctx, goal, scope.as_deref())? {
+        // A known task that still has work inside a window is not finished by
+        // opening the app. Refuse before any earlier step can be reported as
+        // the whole task.
+        if playbook_leaves_window_work(&matched.steps) {
+            return Err(window_work_was_not_done());
+        }
         return run_actions(ctx, &actions_from_steps(&matched.steps), prompter);
     }
 
@@ -55,7 +61,27 @@ pub fn try_concrete(
     if route_task(class, choice, goal) != Route::Concrete {
         return Ok(None);
     }
+    if let TaskStrategy::DesktopApp { goal, .. } = &strategy {
+        if !jean_protocol::admission::opening_the_window_finishes_the_goal(goal) {
+            return Err(window_work_was_not_done());
+        }
+    }
     run_actions(ctx, &actions_from_strategy(&strategy), prompter)
+}
+
+fn playbook_leaves_window_work(steps: &[PlaybookStep]) -> bool {
+    steps.iter().any(|step| match step {
+        PlaybookStep::DesktopGoal { goal, .. } => {
+            !jean_protocol::admission::opening_the_window_finishes_the_goal(goal)
+        }
+        _ => false,
+    })
+}
+
+fn window_work_was_not_done() -> crate::error::CoreError {
+    crate::error::CoreError::UnfinishedConcrete {
+        reason: "this task still has work inside a window. Opening the app does not finish it, so it was not counted as done. Run that goal from the desktop companion, which can check the window afterwards.".into(),
+    }
 }
 
 /// If `JEAN_WORKSPACE` names a directory this process has not configured, use it
@@ -122,8 +148,17 @@ enum Action {
 fn actions_from_strategy(strategy: &TaskStrategy) -> Vec<Action> {
     match strategy {
         TaskStrategy::DirectSteps { steps, .. } => actions_from_steps(steps),
-        TaskStrategy::DesktopApp { window, launch, .. } => {
-            if *launch || !window.trim().is_empty() {
+        TaskStrategy::DesktopApp {
+            window,
+            goal,
+            launch,
+            ..
+        } => {
+            // Work inside the window is refused above. This arm must not turn
+            // that goal into a launch and then report the launch as success.
+            if !jean_protocol::admission::opening_the_window_finishes_the_goal(goal) {
+                Vec::new()
+            } else if *launch || !window.trim().is_empty() {
                 vec![Action::Intent(Intent::Launch(LaunchRequest {
                     query: window.clone(),
                     expect_window: true,
@@ -187,12 +222,23 @@ fn actions_from_steps(steps: &[PlaybookStep]) -> Vec<Action> {
                 window_timeout: intent::DEFAULT_WINDOW_TIMEOUT,
                 expect_window: *expect_window,
             }))),
-            PlaybookStep::DesktopGoal { window, launch, .. } => {
-                Some(Action::Intent(Intent::Launch(LaunchRequest {
-                    query: window.clone(),
-                    expect_window: *launch,
-                    ..LaunchRequest::default()
-                })))
+            PlaybookStep::DesktopGoal {
+                window,
+                goal,
+                launch,
+            } => {
+                // Same rule as a solver desktop goal: do not launch in place of
+                // work inside the window. The playbook is refused before this
+                // list runs when the goal still names that work.
+                if !jean_protocol::admission::opening_the_window_finishes_the_goal(goal) {
+                    None
+                } else {
+                    Some(Action::Intent(Intent::Launch(LaunchRequest {
+                        query: window.clone(),
+                        expect_window: *launch,
+                        ..LaunchRequest::default()
+                    })))
+                }
             }
             PlaybookStep::InspectProcess { name, sort, limit } => {
                 Some(Action::Intent(Intent::Process(ProcessRequest {
