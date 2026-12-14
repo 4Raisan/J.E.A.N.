@@ -27,7 +27,7 @@ pub struct Migration {
 /// Hard-coded rather than derived so a truncated or reordered list is caught by
 /// the `schema_version_matches_the_last_migration` test instead of silently
 /// leaving databases half-migrated.
-pub const SCHEMA_VERSION: u32 = 6;
+pub const SCHEMA_VERSION: u32 = 8;
 
 /// Every migration, oldest first.
 pub const MIGRATIONS: &[Migration] = &[
@@ -60,6 +60,16 @@ pub const MIGRATIONS: &[Migration] = &[
         version: 6,
         name: "phase_six_cognitive_memory_and_playbooks",
         sql: V6_PHASE_SIX,
+    },
+    Migration {
+        version: 7,
+        name: "reminders",
+        sql: V7_REMINDERS,
+    },
+    Migration {
+        version: 8,
+        name: "knowledge_skills_and_memory_links",
+        sql: V8_SKILLS_AND_LINKS,
     },
 ];
 
@@ -724,6 +734,102 @@ CREATE TABLE playbook_runs (
 CREATE INDEX idx_playbook_runs_playbook ON playbook_runs (playbook_id, at_ms DESC);
 ";
 
+/// A reminder, a timer, or a repeating nudge. Its own step so a database that
+/// already has the table is not asked to create it again.
+const V7_REMINDERS: &str = "\
+CREATE TABLE reminders (
+    id                   TEXT PRIMARY KEY NOT NULL,
+    message              TEXT NOT NULL CHECK (length(message) BETWEEN 1 AND 500),
+    kind                 TEXT NOT NULL CHECK (kind IN ('reminder','timer','recurring')),
+    due_at_ms            INTEGER NOT NULL,
+    repeat_interval_secs INTEGER CHECK (repeat_interval_secs IS NULL OR repeat_interval_secs > 0),
+    status               TEXT NOT NULL DEFAULT 'pending'
+                         CHECK (status IN ('pending','fired','cancelled')),
+    created_at_ms        INTEGER NOT NULL,
+    fired_at_ms          INTEGER
+);
+
+CREATE INDEX idx_reminders_due ON reminders (status, due_at_ms);
+";
+
+/// A skill is a pattern worth keeping. A link says how one memory bears on
+/// another: a fact, a note, an episode, a playbook, or a skill.
+const V8_SKILLS_AND_LINKS: &str = "\
+CREATE TABLE knowledge_skills (
+    id                    TEXT PRIMARY KEY NOT NULL,
+    slug                  TEXT NOT NULL UNIQUE CHECK (length(slug) BETWEEN 1 AND 80),
+    title                 TEXT NOT NULL CHECK (length(title) BETWEEN 1 AND 120),
+    domain                TEXT NOT NULL CHECK (domain IN
+                            ('web','desktop_ui','workspace','cli','debugging','workflow','general')),
+    abstract_pattern      TEXT NOT NULL CHECK (length(abstract_pattern) BETWEEN 1 AND 1000),
+    applicability_tags    TEXT NOT NULL DEFAULT '' CHECK (length(applicability_tags) <= 260),
+    verification_strategy TEXT NOT NULL DEFAULT '' CHECK (length(verification_strategy) <= 500),
+    pitfalls              TEXT NOT NULL DEFAULT '' CHECK (length(pitfalls) <= 600),
+    source_scopes         TEXT NOT NULL DEFAULT '[]',
+    transfer_count        INTEGER NOT NULL DEFAULT 0,
+    verified_successes    INTEGER NOT NULL DEFAULT 0,
+    failures              INTEGER NOT NULL DEFAULT 0,
+    confidence            INTEGER NOT NULL DEFAULT 70 CHECK (confidence BETWEEN 0 AND 100),
+    status                TEXT NOT NULL DEFAULT 'active' CHECK (status IN
+                            ('active','superseded','archived')),
+    created_at_ms         INTEGER NOT NULL,
+    updated_at_ms         INTEGER NOT NULL
+);
+
+CREATE INDEX idx_knowledge_skills_active
+    ON knowledge_skills (status, domain, confidence DESC, updated_at_ms DESC);
+
+CREATE VIRTUAL TABLE knowledge_skills_fts USING fts5(
+    title,
+    abstract_pattern,
+    applicability_tags,
+    pitfalls,
+    tokenize = 'unicode61 remove_diacritics 2'
+);
+
+CREATE TRIGGER knowledge_skills_fts_after_insert AFTER INSERT ON knowledge_skills BEGIN
+    INSERT INTO knowledge_skills_fts(rowid, title, abstract_pattern, applicability_tags, pitfalls)
+    VALUES (new.rowid,
+            substr(jean_redact(new.title), 1, 120),
+            substr(jean_redact(new.abstract_pattern), 1, 512),
+            substr(jean_redact(new.applicability_tags), 1, 260),
+            substr(jean_redact(new.pitfalls), 1, 512));
+END;
+
+CREATE TRIGGER knowledge_skills_fts_after_update AFTER UPDATE OF title, abstract_pattern, applicability_tags, pitfalls ON knowledge_skills BEGIN
+    DELETE FROM knowledge_skills_fts WHERE rowid = new.rowid;
+    INSERT INTO knowledge_skills_fts(rowid, title, abstract_pattern, applicability_tags, pitfalls)
+    VALUES (new.rowid,
+            substr(jean_redact(new.title), 1, 120),
+            substr(jean_redact(new.abstract_pattern), 1, 512),
+            substr(jean_redact(new.applicability_tags), 1, 260),
+            substr(jean_redact(new.pitfalls), 1, 512));
+END;
+
+CREATE TRIGGER knowledge_skills_fts_after_delete AFTER DELETE ON knowledge_skills BEGIN
+    DELETE FROM knowledge_skills_fts WHERE rowid = old.rowid;
+END;
+
+CREATE TABLE memory_links (
+    id            INTEGER PRIMARY KEY,
+    source_kind   TEXT NOT NULL CHECK (source_kind IN ('fact','note','episode','playbook','skill')),
+    source_id     TEXT NOT NULL CHECK (length(source_id) BETWEEN 1 AND 120),
+    target_kind   TEXT NOT NULL CHECK (target_kind IN ('fact','note','episode','playbook','skill')),
+    target_id     TEXT NOT NULL CHECK (length(target_id) BETWEEN 1 AND 120),
+    relation      TEXT NOT NULL CHECK (relation IN
+                    ('supports','contradicts','generalizes','transfers_to','recovered_by','used_in','supersedes')),
+    weight        INTEGER NOT NULL DEFAULT 60 CHECK (weight BETWEEN 1 AND 100),
+    created_at_ms INTEGER NOT NULL,
+    UNIQUE (source_kind, source_id, relation, target_kind, target_id)
+);
+
+CREATE INDEX idx_memory_links_source
+    ON memory_links (source_kind, source_id, weight DESC);
+
+CREATE INDEX idx_memory_links_target
+    ON memory_links (target_kind, target_id, weight DESC);
+";
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1154,6 +1260,28 @@ mod tests {
             for event in ["insert", "update", "delete"] {
                 let needle = format!("CREATE TRIGGER {source}_fts_after_{event}");
                 assert!(v6.contains(&needle), "v6 is missing trigger {needle}");
+            }
+        }
+    }
+
+    #[test]
+    fn later_schemas_add_reminders_then_skills_and_links() {
+        let reminders = MIGRATIONS[6].sql;
+        let skills = MIGRATIONS[7].sql;
+        assert!(reminders.contains("CREATE TABLE reminders ("));
+        assert!(reminders.contains("CREATE INDEX idx_reminders_due"));
+        assert!(!reminders.contains("knowledge_skills"));
+        assert!(!reminders.contains("memory_links"));
+        assert!(skills.contains("CREATE TABLE knowledge_skills ("));
+        assert!(skills.contains("CREATE TABLE memory_links ("));
+        assert!(skills.contains("CREATE TRIGGER knowledge_skills_fts_after_insert"));
+        assert!(!skills.contains("CREATE TABLE reminders"));
+        for sql in [reminders, skills] {
+            for forbidden in ["ALTER TABLE", "DROP TABLE", "DROP INDEX"] {
+                assert!(
+                    !sql.contains(forbidden),
+                    "a later schema must not contain {forbidden}"
+                );
             }
         }
     }
