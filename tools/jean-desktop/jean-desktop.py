@@ -605,6 +605,8 @@ class Overlay(QWidget):
         self.voice_settings = QSettings("JEAN", "Desktop")
         saved_mode = self.voice_settings.value("mode", "smart", type=str)
         self.mode = saved_mode if saved_mode in ("smart", "task", "chat") else "smart"
+        saved_experience = self.voice_settings.value("experience", "simple", type=str)
+        self.experience = saved_experience if saved_experience in ("simple", "pro") else "simple"
         self.speak_replies = self.voice_settings.value("speak_replies", True, type=bool)
         self.brief_speech = self.voice_settings.value("brief_speech", True, type=bool)
         self.idle_dream_enabled = self.voice_settings.value("idle_dream", True, type=bool)
@@ -684,6 +686,16 @@ class Overlay(QWidget):
         self.talk.setToolTip("Start or stop microphone capture")
         self.talk.clicked.connect(self.toggle_listen)
         controls.addWidget(self.talk)
+        self.stop_speech = QPushButton("Stop speech")
+        self.stop_speech.setObjectName("mini")
+        self.stop_speech.setToolTip("Stop spoken playback")
+        self.stop_speech.clicked.connect(self.stop_speech_playback)
+        self.stop_speech.setEnabled(False)
+        controls.addWidget(self.stop_speech)
+        self.experience_btn = QPushButton("Pro")
+        self.experience_btn.setObjectName("mini")
+        self.experience_btn.clicked.connect(self.toggle_experience)
+        controls.addWidget(self.experience_btn)
         self.mode_btn = QPushButton(f"Mode: {self.mode.capitalize()}")
         self.mode_btn.setObjectName("mini")
         self.mode_btn.setToolTip("Switch between Smart, Task, and Chat")
@@ -693,17 +705,11 @@ class Overlay(QWidget):
         self.backend_btn.setObjectName("mini")
         self._update_models_tooltip()
         self.backend_btn.clicked.connect(self.show_model_settings)
-        self.stop_speech = QPushButton("Stop speech")
-        self.stop_speech.setObjectName("mini")
-        self.stop_speech.setToolTip("Stop spoken playback")
-        self.stop_speech.clicked.connect(self.stop_speech_playback)
-        self.stop_speech.setEnabled(False)
-        controls.addWidget(self.stop_speech)
-        more = QPushButton("More")
-        more.setObjectName("mini")
-        self.more_menu = QMenu(more)
-        more.setMenu(self.more_menu)
-        controls.addWidget(more)
+        self.more_button = QPushButton("More")
+        self.more_button.setObjectName("mini")
+        self.more_menu = QMenu(self.more_button)
+        self.more_button.setMenu(self.more_menu)
+        controls.addWidget(self.more_button)
         box.addLayout(controls)
         wake_saved = self.voice_settings.value("wake_enabled", True, type=bool)
         self.wake_button = QPushButton("Wake: On" if wake_saved else "Wake: Off")
@@ -849,6 +855,7 @@ class Overlay(QWidget):
         self.section_layout = read_layout(self.voice_settings, self.sections)
         self.open_sections = {key for key, pinned in self.section_layout.items() if pinned}
         self._apply_section_layout()
+        self._apply_experience()
         outer.addWidget(self.card)
         self.card.hide()
         toggle_row = QHBoxLayout()
@@ -991,6 +998,33 @@ class Overlay(QWidget):
 
     def toggle_mode(self):
         self.set_mode({"smart": "task", "task": "chat", "chat": "smart"}[self.mode])
+
+    def toggle_experience(self):
+        self.set_experience("pro" if self.experience == "simple" else "simple")
+
+    def set_experience(self, experience):
+        if experience not in ("simple", "pro"):
+            return
+        anchor = self._ring_position() if self.isVisible() else None
+        self.experience = experience
+        self.voice_settings.setValue("experience", experience)
+        self._apply_experience()
+        if anchor is not None:
+            self._resize_around_ring(anchor)
+
+    def _apply_experience(self):
+        pro = self.experience == "pro"
+        self.experience_btn.setText("Simple" if pro else "Pro")
+        self.experience_btn.setToolTip(
+            "Show the few controls" if pro else "Show workspace, models, and task controls"
+        )
+        self.mode_btn.setVisible(pro)
+        self.more_button.setVisible(pro)
+        if pro:
+            self._apply_section_layout()
+            return
+        for _title, widget in self.sections.values():
+            widget.setVisible(False)
 
     def set_workspace_path(self, path):
         self.workspace.setText(path)

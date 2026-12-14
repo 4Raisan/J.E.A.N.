@@ -957,5 +957,41 @@ class DesktopRegressionTests(unittest.TestCase):
                     overlay2.close()
 
 
+    def test_23_simple_mode_keeps_the_ring_and_hides_the_extra_controls(self):
+        from PyQt6.QtCore import QSettings
+
+        with tempfile.TemporaryDirectory(prefix="jean-experience-") as tmp:
+            ini_path = Path(tmp) / "desktop.ini"
+
+            def make_settings(*_args, **_kwargs):
+                return QSettings(str(ini_path), QSettings.Format.IniFormat)
+
+            with mock.patch.object(JEAN_DESKTOP, "QSettings", side_effect=make_settings):
+                overlay = JEAN_DESKTOP.Overlay()
+                try:
+                    overlay.show()
+                    overlay.card.show()
+                    self.app.processEvents()
+                    self.assertEqual(overlay.experience, "simple")
+                    self.assertFalse(overlay.reactor.isHidden())
+                    self.assertFalse(overlay.talk.isHidden())
+                    self.assertFalse(overlay.stop_speech.isHidden())
+                    self.assertTrue(overlay.mode_btn.isHidden())
+                    self.assertTrue(overlay.more_button.isHidden())
+                    self.assertFalse(overlay.yolo.isVisible())
+                    self.assertTrue(overlay.sections["activity"][1].isHidden())
+                    overlay.set_experience("pro")
+                    self.app.processEvents()
+                    self.assertFalse(overlay.reactor.isHidden())
+                    self.assertFalse(overlay.mode_btn.isHidden())
+                    self.assertFalse(overlay.more_button.isHidden())
+                    overlay.set_experience("simple")
+                    self.app.processEvents()
+                    self.assertTrue(overlay.mode_btn.isHidden())
+                    self.assertFalse(overlay.reactor.isHidden())
+                finally:
+                    overlay.close()
+
+
 if __name__ == "__main__":
     unittest.main()
