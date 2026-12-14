@@ -37,6 +37,7 @@ from urllib.parse import urlencode
 
 import voice_bench
 import gemini_listening
+import jean_exe
 import model_settings
 from desktop_panels import AudioControls, LAYOUT_KEY, LayoutEditor, SettingsDialog, read_layout
 from audio_meter import PlaybackMeter
@@ -52,7 +53,7 @@ from PyQt6.QtWidgets import (QApplication, QWidget, QVBoxLayout, QHBoxLayout,
 
 ROOT = Path(__file__).resolve().parents[2]
 HERE = Path(__file__).resolve().parent
-EXE = ROOT / "target" / "debug" / "jean.exe"
+EXE = jean_exe.find_jean_executable(ROOT)
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 TALK_HOTKEY_ID = 1
 WM_HOTKEY = 0x0312
