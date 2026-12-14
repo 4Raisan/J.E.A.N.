@@ -13,8 +13,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use jean_model::{ChatRequest, ModelClient};
 use jean_protocol::TaskState;
 use jean_store::{
-    DreamCycleRecord, MemoryEpisode, MemoryNote, MemoryNoteUpsert, NewMemoryEpisode,
-    NewMemoryNote, PlaybookRecord, SavedFact, TaskFilter,
+    DreamCycleRecord, MemoryEpisode, MemoryNote, MemoryNoteUpsert, NewMemoryEpisode, NewMemoryNote,
+    PlaybookRecord, SavedFact, TaskFilter,
 };
 use serde::Deserialize;
 
@@ -23,6 +23,10 @@ use crate::error::Result;
 
 pub const DEFAULT_RECALL_CHARS: usize = 2400;
 const STALE_NOTE_AGE_MS: i64 = 14 * 24 * 60 * 60 * 1000;
+/// How many stored flows one idle pass reads.
+const TIGHTEN_SCAN: usize = 12;
+/// How many duplicate flows one idle pass removes, then stops.
+const TIGHTEN_WRITES: usize = 3;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SelfUpdateKind {
@@ -128,7 +132,10 @@ impl RecalledMemory {
         }
         if parts.is_empty() {
             for pb in self.playbooks.iter().take(2) {
-                parts.push(format!("Known playbook {}: {}", pb.display_name, pb.description));
+                parts.push(format!(
+                    "Known playbook {}: {}",
+                    pb.display_name, pb.description
+                ));
             }
         }
         if parts.is_empty() {
@@ -250,8 +257,16 @@ fn extract_and_update_inner(
             scope: clean_scope.to_owned(),
             topic_key: candidate.topic_key,
             text: candidate.text,
-            confidence: if is_correction { 95 } else { candidate.confidence },
-            salience: if is_correction { 88 } else { candidate.salience },
+            confidence: if is_correction {
+                95
+            } else {
+                candidate.confidence
+            },
+            salience: if is_correction {
+                88
+            } else {
+                candidate.salience
+            },
             origin: "self_update".to_owned(),
         };
         match ctx.store.upsert_memory_note(&note) {
@@ -388,9 +403,8 @@ pub fn recall_context(
     //    utterances that have already been distilled into active semantic memory_notes so
     //    superseded raw statements do not contradict updated notes in the prompt).
     let mut seen_ep_ids = BTreeSet::new();
-    let usable_episode = |ep: &MemoryEpisode| {
-        !matches!(ep.kind.as_str(), "preference_signal" | "correction")
-    };
+    let usable_episode =
+        |ep: &MemoryEpisode| !matches!(ep.kind.as_str(), "preference_signal" | "correction");
     for token in tokens.iter().take(3) {
         if let Ok(found) = ctx.store.search_episodes(token, scope, 4) {
             for ep in found.into_iter().filter(usable_episode) {
@@ -603,6 +617,9 @@ pub fn dream(
     let mut playbooks_promoted = 0i64;
     let mut promoted_playbooks = Vec::new();
     for (_norm, items) in &task_success_groups {
+        if playbooks_promoted >= TIGHTEN_WRITES as i64 {
+            break;
+        }
         if items.len() < 2 {
             continue;
         }
@@ -724,13 +741,22 @@ pub fn dream(
         }
     }
 
+    let tightened = tighten_flows(
+        ctx,
+        if clean_scope.is_empty() {
+            None
+        } else {
+            Some(clean_scope)
+        },
+    )?;
+
     let summary = if !model_summary.trim().is_empty()
         && ctx.redactor.redact(model_summary.trim()) == model_summary.trim()
     {
         model_summary.trim().chars().take(500).collect()
     } else {
         format!(
-            "Dream cycle ({mode}): scanned {episodes_scanned} episode(s) and {tasks_scanned} task(s); created {notes_created}, reinforced {notes_updated}, superseded {notes_superseded}, archived {notes_archived} note(s); promoted {playbooks_promoted} playbook(s)."
+            "Dream cycle ({mode}): scanned {episodes_scanned} episode(s) and {tasks_scanned} task(s); created {notes_created}, reinforced {notes_updated}, superseded {notes_superseded}, archived {notes_archived} note(s); promoted {playbooks_promoted} playbook(s); tightened {tightened} flow(s)."
         )
     };
 
@@ -755,6 +781,61 @@ pub fn dream(
         updated_notes,
         promoted_playbooks,
     })
+}
+
+/// Drop a few duplicate dream-promoted flows, then stop.
+///
+/// One pass reads at most [`TIGHTEN_SCAN`] playbooks and forgets at most
+/// [`TIGHTEN_WRITES`]. A taught playbook is kept. No model is called.
+fn tighten_flows(ctx: &Context, scope: Option<&str>) -> Result<i64> {
+    let playbooks = ctx.store.list_playbooks(scope, TIGHTEN_SCAN)?;
+    let mut groups: BTreeMap<String, Vec<PlaybookRecord>> = BTreeMap::new();
+    for playbook in playbooks {
+        let Ok(steps) = crate::playbooks::parse_steps(&playbook) else {
+            continue;
+        };
+        let Some(tool) = single_empty_command(&steps) else {
+            continue;
+        };
+        groups.entry(tool).or_default().push(playbook);
+    }
+    let mut removed = 0i64;
+    for group in groups.values() {
+        if group.len() < 2 {
+            continue;
+        }
+        let keeper = group
+            .iter()
+            .min_by_key(|playbook| keeper_rank(playbook))
+            .expect("group is non-empty");
+        for playbook in group {
+            if removed >= TIGHTEN_WRITES as i64 {
+                return Ok(removed);
+            }
+            if playbook.id == keeper.id || playbook.source != "dream_promoted" {
+                continue;
+            }
+            if ctx.store.forget_playbook(&playbook.name)?.is_some() {
+                removed += 1;
+            }
+        }
+    }
+    Ok(removed)
+}
+
+fn single_empty_command(steps: &[crate::playbooks::PlaybookStep]) -> Option<String> {
+    match steps {
+        [crate::playbooks::PlaybookStep::RunCommand { tool, args }] if args.is_empty() => {
+            Some(tool.clone())
+        }
+        _ => None,
+    }
+}
+
+fn keeper_rank(playbook: &PlaybookRecord) -> (u8, u8, String) {
+    let taught = u8::from(playbook.source == "dream_promoted");
+    let noisy = u8::from(playbook.name.starts_with("playbook-step"));
+    (taught, noisy, playbook.name.clone())
 }
 
 #[derive(Deserialize)]
@@ -909,18 +990,73 @@ fn extract_candidates(text: &str, is_correction: bool) -> Vec<ExtractedCandidate
 
     // 2) Explicit slot assignments ("my <slot> is <val>")
     for (prefix, category, topic_key, label) in [
-        ("my favorite editor is ", "preference", "preference.editor", "Operator prefers editor"),
-        ("my default editor is ", "preference", "preference.editor", "Operator prefers editor"),
-        ("my editor is ", "preference", "preference.editor", "Operator prefers editor"),
-        ("my ide is ", "preference", "preference.editor", "Operator prefers IDE"),
-        ("my default browser is ", "preference", "preference.browser", "Operator prefers browser"),
-        ("my browser is ", "preference", "preference.browser", "Operator prefers browser"),
-        ("my timezone is ", "person", "user.timezone", "Operator timezone is"),
+        (
+            "my favorite editor is ",
+            "preference",
+            "preference.editor",
+            "Operator prefers editor",
+        ),
+        (
+            "my default editor is ",
+            "preference",
+            "preference.editor",
+            "Operator prefers editor",
+        ),
+        (
+            "my editor is ",
+            "preference",
+            "preference.editor",
+            "Operator prefers editor",
+        ),
+        (
+            "my ide is ",
+            "preference",
+            "preference.editor",
+            "Operator prefers IDE",
+        ),
+        (
+            "my default browser is ",
+            "preference",
+            "preference.browser",
+            "Operator prefers browser",
+        ),
+        (
+            "my browser is ",
+            "preference",
+            "preference.browser",
+            "Operator prefers browser",
+        ),
+        (
+            "my timezone is ",
+            "person",
+            "user.timezone",
+            "Operator timezone is",
+        ),
         ("i live in ", "person", "user.location", "Operator lives in"),
-        ("my workspace is ", "project", "project.workspace", "Operator primary workspace is"),
-        ("my main project is ", "project", "project.primary", "Operator primary project is"),
-        ("my project uses ", "project", "project.stack", "Operator project uses"),
-        ("i work on ", "project", "project.primary", "Operator works on"),
+        (
+            "my workspace is ",
+            "project",
+            "project.workspace",
+            "Operator primary workspace is",
+        ),
+        (
+            "my main project is ",
+            "project",
+            "project.primary",
+            "Operator primary project is",
+        ),
+        (
+            "my project uses ",
+            "project",
+            "project.stack",
+            "Operator project uses",
+        ),
+        (
+            "i work on ",
+            "project",
+            "project.primary",
+            "Operator works on",
+        ),
     ] {
         if let Some(val) = strip_ci_prefix(trimmed, &lower, prefix) {
             let val = clean_clause(val);
@@ -1002,9 +1138,11 @@ fn clean_clause(s: &str) -> String {
 
 fn infer_preference_topic(text: &str) -> String {
     let lower = text.to_ascii_lowercase();
-    if ["vs code", "vscode", "cursor", "neovim", "vim", "zed", "intellij", "editor", "ide"]
-        .iter()
-        .any(|kw| lower.contains(kw))
+    if [
+        "vs code", "vscode", "cursor", "neovim", "vim", "zed", "intellij", "editor", "ide",
+    ]
+    .iter()
+    .any(|kw| lower.contains(kw))
     {
         return "preference.editor".into();
     }
@@ -1014,15 +1152,31 @@ fn infer_preference_topic(text: &str) -> String {
     {
         return "preference.browser".into();
     }
-    if ["dark mode", "light mode", "theme", "concise", "brief", "short replies", "verbose"]
-        .iter()
-        .any(|kw| lower.contains(kw))
+    if [
+        "dark mode",
+        "light mode",
+        "theme",
+        "concise",
+        "brief",
+        "short replies",
+        "verbose",
+    ]
+    .iter()
+    .any(|kw| lower.contains(kw))
     {
         return "preference.style".into();
     }
-    if ["rust", "python", "typescript", "javascript", "go ", "golang", "c++"]
-        .iter()
-        .any(|kw| lower.contains(kw))
+    if [
+        "rust",
+        "python",
+        "typescript",
+        "javascript",
+        "go ",
+        "golang",
+        "c++",
+    ]
+    .iter()
+    .any(|kw| lower.contains(kw))
     {
         return "preference.language".into();
     }
@@ -1065,10 +1219,10 @@ pub(crate) fn short_topic_slug(text: &str) -> String {
 
 fn meaningful_tokens(query: &str) -> Vec<String> {
     const STOP: &[&str] = &[
-        "the", "and", "for", "that", "this", "with", "from", "what", "when", "where", "who",
-        "how", "why", "about", "into", "your", "have", "does", "did", "can", "could", "would",
-        "should", "please", "jean", "hey", "remember", "recall", "tell", "show", "give", "make",
-        "check", "are", "was", "were", "been", "being", "will", "just", "like", "know",
+        "the", "and", "for", "that", "this", "with", "from", "what", "when", "where", "who", "how",
+        "why", "about", "into", "your", "have", "does", "did", "can", "could", "would", "should",
+        "please", "jean", "hey", "remember", "recall", "tell", "show", "give", "make", "check",
+        "are", "was", "were", "been", "being", "will", "just", "like", "know",
     ];
     let mut seen = BTreeSet::new();
     let mut out = Vec::new();
@@ -1178,12 +1332,8 @@ mod tests {
         assert_eq!(first[0].kind, SelfUpdateKind::Created);
         assert_eq!(first[0].note.topic_key, "preference.editor");
 
-        let updated = extract_and_update_from_utterance(
-            &ctx,
-            None,
-            "Actually, my editor is Cursor",
-        )
-        .unwrap();
+        let updated =
+            extract_and_update_from_utterance(&ctx, None, "Actually, my editor is Cursor").unwrap();
         assert_eq!(updated.len(), 1);
         assert!(matches!(updated[0].kind, SelfUpdateKind::Superseded { .. }));
         assert!(updated[0].note.text.contains("Cursor"));
@@ -1200,7 +1350,10 @@ mod tests {
         let recalled = recall_context(&ctx, "What editor do I use?", None, 2000).unwrap();
         let block = recalled.render_prompt_block(2000);
         assert!(block.contains("Cursor"), "recalled block: {block}");
-        assert!(!block.contains("VS Code"), "superseded editor leaked: {block}");
+        assert!(
+            !block.contains("VS Code"),
+            "superseded editor leaked: {block}"
+        );
         assert!(!block.contains("SYNTHETICSECRET"));
 
         // A subsequent dream cycle must NOT replay already-applied self-updates or flip-flop notes.
@@ -1228,7 +1381,11 @@ mod tests {
             );
             ctx.store.insert_task(&task).unwrap();
             ctx.store
-                .transition(&tid, TaskState::Failed, Some("connection timed out on port 443"))
+                .transition(
+                    &tid,
+                    TaskState::Failed,
+                    Some("connection timed out on port 443"),
+                )
                 .unwrap();
             ctx.store
                 .set_outcome(&tid, "failed", "connection timed out on port 443")
@@ -1254,7 +1411,9 @@ mod tests {
 
         let active = ctx.store.active_memory_notes(None, 20).unwrap();
         assert!(active.iter().any(|n| n.text.contains("Tony Stark")));
-        assert!(active.iter().any(|n| n.category == "lesson" && n.text.contains("remote.build")));
+        assert!(active
+            .iter()
+            .any(|n| n.category == "lesson" && n.text.contains("remote.build")));
 
         // Verify deep model-assisted dreaming supersedes an existing note safely and rejects secrets.
         let tony_id = active
@@ -1296,8 +1455,50 @@ mod tests {
 
         let active_after = ctx.store.active_memory_notes(None, 20).unwrap();
         assert!(active_after.iter().any(|n| n.text.contains("Rashen")));
-        assert!(active_after.iter().any(|n| n.text.contains("Primary language is Rust")));
-        assert!(!active_after.iter().any(|n| n.text.contains("MUSTBEREJECTED")));
+        assert!(active_after
+            .iter()
+            .any(|n| n.text.contains("Primary language is Rust")));
+        assert!(!active_after
+            .iter()
+            .any(|n| n.text.contains("MUSTBEREJECTED")));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_idle_pass_drops_a_few_duplicate_flows_and_stops() {
+        let (ctx, dir) = temp_ctx("tighten");
+        let step = vec![crate::playbooks::PlaybookStep::RunCommand {
+            tool: "windows.version".into(),
+            args: vec![],
+        }];
+        for index in 0..6 {
+            crate::playbooks::save_typed_playbook(
+                &ctx,
+                &format!("flow-{index}"),
+                "show the windows version",
+                "duplicate flow",
+                &["show the windows version".into()],
+                None,
+                &[],
+                &step,
+                "dream_promoted",
+            )
+            .unwrap();
+        }
+        let started = std::time::Instant::now();
+        let removed = tighten_flows(&ctx, None).unwrap();
+        let elapsed = started.elapsed();
+        assert_eq!(removed, TIGHTEN_WRITES as i64);
+        assert!(
+            elapsed.as_millis() < 1000,
+            "one idle pass stayed under a second: {elapsed:?}"
+        );
+        assert_eq!(ctx.store.list_playbooks(None, 20).unwrap().len(), 3);
+
+        assert_eq!(tighten_flows(&ctx, None).unwrap(), 2);
+        assert_eq!(ctx.store.list_playbooks(None, 20).unwrap().len(), 1);
+        assert_eq!(tighten_flows(&ctx, None).unwrap(), 0);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
