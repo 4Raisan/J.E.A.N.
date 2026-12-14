@@ -76,26 +76,67 @@ pub fn propose_strategy(
     let trimmed = goal.trim();
 
     // 1) Fast deterministic capability routing (works 100% offline too!).
-    if let Some(direct) = deterministic_strategy(ctx, trimmed, workspace) {
-        return Ok(direct);
-    }
-
-    // 2) Model-assisted strategy discovery for novel / unfamiliar tasks.
-    if let Some(model) = client {
+    let raw = if let Some(direct) = deterministic_strategy(ctx, trimmed, workspace) {
+        direct
+    } else if let Some(model) = client {
+        // 2) Model-assisted strategy discovery for novel / unfamiliar tasks.
         let scope = workspace.map(|p| p.display().to_string());
-        if let Some(proposed) =
-            model_strategy(ctx, model, trimmed, workspace, scope.as_deref(), cancel)
-        {
-            return Ok(proposed);
+        model_strategy(ctx, model, trimmed, workspace, scope.as_deref(), cancel).unwrap_or_else(
+            || TaskStrategy::StructuredPlan {
+                goal: trimmed.to_owned(),
+                rationale: "planning against registered tools, apps, processes, and workspace files"
+                    .into(),
+            },
+        )
+    } else {
+        // 3) Honest fallback: hand to the structured planner (`jean do`) which enforces
+        //    catalog, policy, and verification rules.
+        TaskStrategy::StructuredPlan {
+            goal: trimmed.to_owned(),
+            rationale: "planning against registered tools, apps, processes, and workspace files"
+                .into(),
         }
-    }
+    };
+    Ok(adjust_for_route(raw, trimmed, workspace))
+}
 
-    // 3) Honest fallback: hand to the structured planner (`jean do`) which enforces
-    //    catalog, policy, and verification rules.
-    Ok(TaskStrategy::StructuredPlan {
-        goal: trimmed.to_owned(),
-        rationale: "planning against registered tools, apps, processes, and workspace files".into(),
-    })
+/// An unseen workspace, or a clarify aimed at a concrete imperative, must not
+/// be the end of the task. Concrete classes stay concrete so planning cannot
+/// replace them.
+fn adjust_for_route(strategy: TaskStrategy, goal: &str, workspace: Option<&Path>) -> TaskStrategy {
+    use jean_protocol::admission::{
+        classify_workspace, route_task, Route, StrategyClass, WorkspaceChoice,
+    };
+    let class = match &strategy {
+        TaskStrategy::DirectSteps { .. } => StrategyClass::Direct,
+        TaskStrategy::StructuredPlan { .. } => StrategyClass::Plan,
+        TaskStrategy::DesktopApp { .. } => StrategyClass::Desktop,
+        TaskStrategy::WorkspaceFiles { .. } => StrategyClass::Workspace,
+        TaskStrategy::Browser { .. } => StrategyClass::Browser,
+        TaskStrategy::Delegate { .. } => StrategyClass::Delegate,
+        TaskStrategy::Clarify { .. } => StrategyClass::Clarify,
+    };
+    let choice = match workspace {
+        Some(path) => classify_workspace(path.exists(), path.is_dir()),
+        None => WorkspaceChoice::ProceedUnscoped,
+    };
+    let choice = if choice == WorkspaceChoice::RejectNotDirectory {
+        WorkspaceChoice::ProceedUnscoped
+    } else {
+        choice
+    };
+    match route_task(class, choice, goal) {
+        Route::Concrete | Route::Ask => strategy,
+        Route::CoveredPlan => match strategy {
+            TaskStrategy::Clarify { .. } => TaskStrategy::StructuredPlan {
+                goal: goal.to_owned(),
+                rationale:
+                    "proceeding on this workspace; a concrete task is not dropped for clarification"
+                        .into(),
+            },
+            other => other,
+        },
+    }
 }
 
 fn deterministic_strategy(
@@ -998,6 +1039,59 @@ mod tests {
         };
         let fallback = propose_strategy(&ctx, Some(&fake_blocked), "Pause the music", None, &cancel).unwrap();
         assert!(matches!(fallback, TaskStrategy::StructuredPlan { .. }));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_unseen_workspace_does_not_stop_a_concrete_task_on_clarify() {
+        let (ctx, dir) = temp_ctx("unseen");
+        let workspace = dir.join("brand-new-project");
+        std::fs::create_dir(&workspace).unwrap();
+        let cancel = AtomicBool::new(false);
+        let fake = FakeSolverModel {
+            reply: Mutex::new(Some(
+                r#"{"strategy":"clarify","question":"Which workspace should I use?"}"#.to_owned(),
+            )),
+        };
+        let strategy = propose_strategy(
+            &ctx,
+            Some(&fake),
+            "Check git status and write a note",
+            Some(&workspace),
+            &cancel,
+        )
+        .unwrap();
+        assert!(
+            !matches!(strategy, TaskStrategy::Clarify { .. }),
+            "an unseen workspace must not end a concrete task in clarify: {strategy:?}"
+        );
+        assert!(
+            matches!(
+                strategy,
+                TaskStrategy::StructuredPlan { .. } | TaskStrategy::DirectSteps { .. }
+            ),
+            "the task has to proceed: {strategy:?}"
+        );
+
+        // A direct diagnostic stays a direct step even when the model would rather plan.
+        let planning = FakeSolverModel {
+            reply: Mutex::new(Some(
+                r#"{"strategy":"plan","rationale":"think about it"}"#.to_owned(),
+            )),
+        };
+        let direct = propose_strategy(
+            &ctx,
+            Some(&planning),
+            "check what is using my RAM",
+            Some(&workspace),
+            &cancel,
+        )
+        .unwrap();
+        assert!(
+            matches!(direct, TaskStrategy::DirectSteps { .. }),
+            "planning must not replace a concrete diagnostic: {direct:?}"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

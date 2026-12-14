@@ -123,8 +123,8 @@ pub fn interact(ctx: &mut Context, tty: bool) -> anyhow::Result<ExitCode> {
                     }
                 }
                 Ok(Input::Line(line)) => {
-                    let utterance = controller.snapshot().utterance;
-                    match tty_line(&line, utterance) {
+                    let snapshot = controller.snapshot();
+                    match tty_line(&line, snapshot.utterance, snapshot.activation.is_some()) {
                         Typed::Send(command) => {
                             let wants_state = matches!(command, OwnerCommand::Status);
                             let reply = owner_request(&mut controller, &mut next, command);
@@ -188,7 +188,7 @@ pub fn interact(ctx: &mut Context, tty: bool) -> anyhow::Result<ExitCode> {
 }
 
 /// A tty line, already stripped, as the session reads it.
-fn tty_line(line: &str, utterance: Option<u64>) -> Typed {
+fn tty_line(line: &str, utterance: Option<u64>, listening: bool) -> Typed {
     let line = line.trim_end_matches(['\r', '\n']);
     let (verb, rest) = match line.split_once(char::is_whitespace) {
         Some((verb, rest)) => (verb, rest.trim()),
@@ -212,6 +212,9 @@ fn tty_line(line: &str, utterance: Option<u64>) -> Typed {
         // session actually owns instead of inventing a number.
         "/stop" => match (rest, utterance) {
             ("", Some(id)) => Typed::Send(OwnerCommand::Interrupt { utterance: id }),
+            // Cancel while listening. Utterance 0 is never a real playback id
+            // (`next_id` starts at 1); the session treats it as "stop the capture".
+            ("", None) if listening => Typed::Send(OwnerCommand::Interrupt { utterance: 0 }),
             ("", None) => Typed::Refused("nothing is playing to interrupt".into()),
             (id, _) => match id.parse::<u64>() {
                 Ok(utterance) => Typed::Send(OwnerCommand::Interrupt { utterance }),

@@ -39,6 +39,7 @@
 //! | [`reconcile`] | Orphan detection after a crash |
 //! | [`verify`] | Proven / not proven / unverifiable |
 
+pub mod admit;
 pub mod browser;
 pub mod captures;
 pub mod context;

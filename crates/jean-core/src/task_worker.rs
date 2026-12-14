@@ -88,20 +88,28 @@ pub fn serve(session: String) -> io::Result<()> {
         let exe = std::env::current_exe().ok();
         let mut ctx = Context::load(exe.as_deref().and_then(|p| p.parent()))?;
         crate::reconcile(&ctx.store)?;
-        let outcome = (|| -> crate::Result<_> {
-            let model = crate::build_model(&ctx.config.model)?;
-            plan_runner::run_owned(
+        let outcome = (|| -> crate::Result<TaskState> {
+            // A playbook or a concrete solver strategy runs before planning.
+            // Planning is the covered fallback, not the thing that drops the task.
+            match crate::admit::try_concrete(
                 &mut ctx,
-                model.as_ref(),
-                (&task_id, &goal),
+                &goal,
                 &mut NoInteractiveApproval,
-                &cancel,
-                &mut |_| {},
-                RunAuthority::OperatorRun,
-            )
+                cancel.atomic(),
+            ) {
+                Ok(Some(state)) => return Ok(state),
+                Ok(None) => {}
+                Err(concrete) => {
+                    return match plan_after_concrete(&mut ctx, &task_id, &goal, &cancel) {
+                        Ok(state) => Ok(state),
+                        Err(_) => Err(concrete),
+                    };
+                }
+            }
+            plan_after_concrete(&mut ctx, &task_id, &goal, &cancel)
         })();
         match outcome {
-            Ok(report) => Ok(report.state),
+            Ok(state) => Ok(state),
             Err(error) => {
                 let state = if cancel.raised() {
                     TaskState::Cancelled
@@ -132,4 +140,23 @@ pub fn serve(session: String) -> io::Result<()> {
     reply(execute.request, Event::TaskFinished { task_id, state })?;
     let _ = done_rx.recv_timeout(std::time::Duration::from_secs(2));
     Ok(())
+}
+
+fn plan_after_concrete(
+    ctx: &mut Context,
+    task_id: &str,
+    goal: &str,
+    cancel: &CancelFlag,
+) -> crate::Result<TaskState> {
+    let model = crate::build_model(&ctx.config.model)?;
+    let report = plan_runner::run_owned(
+        ctx,
+        model.as_ref(),
+        (task_id, goal),
+        &mut NoInteractiveApproval,
+        cancel,
+        &mut |_| {},
+        RunAuthority::OperatorRun,
+    )?;
+    Ok(report.state)
 }
