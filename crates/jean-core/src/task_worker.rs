@@ -99,6 +99,12 @@ pub fn serve(session: String) -> io::Result<()> {
             ) {
                 Ok(Some(state)) => return Ok(state),
                 Ok(None) => {}
+                // A window goal this worker cannot check must stay failed.
+                // A covered plan that exits cleanly would hide the work that
+                // was not done.
+                Err(concrete @ crate::CoreError::UnfinishedConcrete { .. }) => {
+                    return Err(concrete);
+                }
                 Err(concrete) => {
                     return match plan_after_concrete(&mut ctx, &task_id, &goal, &cancel) {
                         Ok(state) => Ok(state),
