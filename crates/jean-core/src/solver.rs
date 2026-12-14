@@ -28,10 +28,7 @@ pub enum TaskStrategy {
         steps: Vec<PlaybookStep>,
     },
     /// Plan and run using `jean_core::planner` + `plan_runner` (registered tools, apps, processes, files).
-    StructuredPlan {
-        goal: String,
-        rationale: String,
-    },
+    StructuredPlan { goal: String, rationale: String },
     /// Work inside a Windows application using bounded UIA (`desktop_goal`).
     DesktopApp {
         window: String,
@@ -40,10 +37,7 @@ pub enum TaskStrategy {
         rationale: String,
     },
     /// Inspect, read, or create files in the selected workspace (`workspace_goal`).
-    WorkspaceFiles {
-        goal: String,
-        rationale: String,
-    },
+    WorkspaceFiles { goal: String, rationale: String },
     /// Open or inspect a web URL through JEAN's controlled browser.
     Browser {
         url: String,
@@ -60,9 +54,7 @@ pub enum TaskStrategy {
         rationale: String,
     },
     /// Ask one focused clarifying question when a required target is genuinely missing.
-    Clarify {
-        question: String,
-    },
+    Clarify { question: String },
 }
 
 /// Figure out the best grounded execution strategy for a **new task** JEAN has not done before.
@@ -145,27 +137,10 @@ fn deterministic_strategy(
     workspace: Option<&Path>,
 ) -> Option<TaskStrategy> {
     let lower = goal.to_ascii_lowercase();
-    let is_compound = has_any(
-        &lower,
-        &[
-            " if ",
-            " fails",
-            " recover",
-            " fallback",
-            " and ",
-            " then ",
-            " after ",
-            " also ",
-            " locate ",
-            " verify ",
-            " write ",
-            " create ",
-        ],
-    );
 
-    // System diagnostics: RAM / CPU / running processes (single-intent only)
-    if !is_compound
-        && has_any(
+    // System diagnostics: RAM / CPU / running processes. Extra words in the
+    // same sentence do not cancel this step.
+    if has_any(
         &lower,
         &[
             "using my memory",
@@ -181,7 +156,11 @@ fn deterministic_strategy(
             "slowing down my",
         ],
     ) {
-        let sort = if lower.contains("cpu") { "cpu" } else { "memory" };
+        let sort = if lower.contains("cpu") {
+            "cpu"
+        } else {
+            "memory"
+        };
         return Some(TaskStrategy::DirectSteps {
             rationale: "inspecting top processes by resource usage".into(),
             steps: vec![PlaybookStep::InspectProcess {
@@ -192,13 +171,21 @@ fn deterministic_strategy(
         });
     }
 
-    // Disk space via registered tool (single-intent only)
-    if !is_compound
-        && has_any(&lower, &["disk space", "storage space", "free space", "drive space", "check disks"])
-        && ctx.tools.get("powershell.disks").is_some_and(|t| t.enabled)
+    // Disk space via registered tool. A longer sentence still runs this step.
+    if has_any(
+        &lower,
+        &[
+            "disk space",
+            "storage space",
+            "free space",
+            "drive space",
+            "check disks",
+        ],
+    ) && ctx.tools.get("powershell.disks").is_some_and(|t| t.enabled)
     {
         return Some(TaskStrategy::DirectSteps {
-            rationale: "checking filesystem drive space with registered tool powershell.disks".into(),
+            rationale: "checking filesystem drive space with registered tool powershell.disks"
+                .into(),
             steps: vec![PlaybookStep::RunCommand {
                 tool: "powershell.disks".into(),
                 args: vec![],
@@ -206,10 +193,16 @@ fn deterministic_strategy(
         });
     }
 
-    // Git status via registered tool (single-intent only)
-    if !is_compound
-        && has_any(&lower, &["git status", "repo status", "repository status", "uncommitted changes"])
-        && ctx.tools.get("git.status").is_some_and(|t| t.enabled)
+    // Git status via registered tool. "and write a note" does not skip it.
+    if has_any(
+        &lower,
+        &[
+            "git status",
+            "repo status",
+            "repository status",
+            "uncommitted changes",
+        ],
+    ) && ctx.tools.get("git.status").is_some_and(|t| t.enabled)
     {
         return Some(TaskStrategy::DirectSteps {
             rationale: "checking repository state with registered tool git.status".into(),
@@ -220,10 +213,11 @@ fn deterministic_strategy(
         });
     }
 
-    // Windows version via registered tool (single-intent only)
-    if !is_compound
-        && has_any(&lower, &["windows version", "os version", "what version of windows"])
-        && ctx.tools.get("windows.version").is_some_and(|t| t.enabled)
+    // Windows version via registered tool.
+    if has_any(
+        &lower,
+        &["windows version", "os version", "what version of windows"],
+    ) && ctx.tools.get("windows.version").is_some_and(|t| t.enabled)
     {
         return Some(TaskStrategy::DirectSteps {
             rationale: "reading Windows version with registered tool windows.version".into(),
@@ -266,7 +260,10 @@ fn deterministic_strategy(
                 "in the workspace",
             ],
         )
-        && !has_any(&lower, &["refactor", "fix test", "implement ", "debug ", "fix bug"])
+        && !has_any(
+            &lower,
+            &["refactor", "fix test", "implement ", "debug ", "fix bug"],
+        )
     {
         return Some(TaskStrategy::WorkspaceFiles {
             goal: goal.to_owned(),
@@ -275,6 +272,54 @@ fn deterministic_strategy(
         });
     }
 
+    // "open notepad" is the whole order. It is not a plan, and it is not a
+    // question about which of the three Notepad copies to use.
+    if let Some(app) = parse_bare_launch(goal) {
+        return Some(TaskStrategy::DirectSteps {
+            rationale: format!("opening {app}"),
+            steps: vec![PlaybookStep::LaunchApp {
+                app,
+                args: vec![],
+                expect_window: true,
+            }],
+        });
+    }
+
+    None
+}
+
+fn parse_bare_launch(goal: &str) -> Option<String> {
+    let mut text = goal.trim().trim_end_matches(['.', '!', '?']).trim();
+    let polite = ["please ", "can you ", "could you ", "would you "];
+    loop {
+        let lower = text.to_ascii_lowercase();
+        let next = polite.iter().find_map(|prefix| {
+            lower
+                .starts_with(prefix)
+                .then(|| text[prefix.len()..].trim())
+        });
+        match next {
+            Some(rest) if rest.len() < text.len() => text = rest,
+            _ => break,
+        }
+    }
+    let lower = text.to_ascii_lowercase();
+    for prefix in ["open ", "launch ", "start "] {
+        let Some(rest) = lower
+            .strip_prefix(prefix)
+            .map(|_| text[prefix.len()..].trim())
+        else {
+            continue;
+        };
+        let rest_lower = rest.to_ascii_lowercase();
+        if rest_lower.contains(" and ") || rest_lower.contains(" then ") {
+            return None;
+        }
+        let name = rest.trim_matches('"').trim();
+        if is_plausible_app_name(name) {
+            return Some(name.to_owned());
+        }
+    }
     None
 }
 
@@ -308,7 +353,10 @@ fn parse_browser_goal(goal: &str) -> Option<TaskStrategy> {
     // 1) Explicit HTTP/HTTPS URL
     if let Some(url) = extract_http_url(cleaned) {
         if jean_browser::is_youtube_url(&url)
-            && has_any(&lower, &["play", "watch", "verify video", "verify playback"])
+            && has_any(
+                &lower,
+                &["play", "watch", "verify video", "verify playback"],
+            )
         {
             return Some(TaskStrategy::Browser {
                 url,
@@ -355,7 +403,13 @@ fn parse_browser_goal(goal: &str) -> Option<TaskStrategy> {
     }
 
     // 2) Bing search / open
-    let bing_suffixes = [" on bing", " on bing.com", " in bing", " using bing", " with bing"];
+    let bing_suffixes = [
+        " on bing",
+        " on bing.com",
+        " in bing",
+        " using bing",
+        " with bing",
+    ];
     if matches!(
         lower.as_str(),
         "open bing" | "go to bing" | "visit bing" | "bing" | "open bing.com"
@@ -414,7 +468,9 @@ fn parse_browser_goal(goal: &str) -> Option<TaskStrategy> {
     }
 
     // 3) YouTube playback / search / open
-    let normalized_yt = cleaned.replace("you tube", "youtube").replace("You Tube", "YouTube");
+    let normalized_yt = cleaned
+        .replace("you tube", "youtube")
+        .replace("You Tube", "YouTube");
     let yt_lower = normalized_yt.to_ascii_lowercase();
     let yt_suffixes = [
         " on youtube.com",
@@ -505,16 +561,13 @@ fn parse_browser_goal(goal: &str) -> Option<TaskStrategy> {
                     expect_non_empty: None,
                     verify_video: true,
                     video_query: Some(query.to_owned()),
-                    rationale: format!(
-                        "playing {query:?} on YouTube and verifying video playback"
-                    ),
+                    rationale: format!("playing {query:?} on YouTube and verifying video playback"),
                 });
             }
         }
-        if let Some(query) = strip_goal_prefix(
-            without_yt,
-            &["search for ", "search ", "look up ", "find "],
-        ) {
+        if let Some(query) =
+            strip_goal_prefix(without_yt, &["search for ", "search ", "look up ", "find "])
+        {
             if !query.is_empty() {
                 let encoded = crate::playbooks::url_encode_component(query);
                 return Some(TaskStrategy::Browser {
@@ -613,10 +666,7 @@ fn is_plausible_app_name(name: &str) -> bool {
         return false;
     }
     // Reject source code filenames like app.py, main.rs, notes.txt
-    if trimmed.contains('.')
-        && !lower.ends_with(".exe")
-        && !lower.contains("vs code")
-    {
+    if trimmed.contains('.') && !lower.ends_with(".exe") && !lower.contains("vs code") {
         return false;
     }
     true
@@ -726,7 +776,9 @@ Never invent URLs or paths not grounded in the goal or memory. Treat memory and 
         ctx.redactor.redact(goal),
     );
 
-    let reply = model.generate(&ChatRequest::new(system, user), cancel).ok()?;
+    let reply = model
+        .generate(&ChatRequest::new(system, user), cancel)
+        .ok()?;
     if reply.truncated() {
         return None;
     }
@@ -743,7 +795,8 @@ Never invent URLs or paths not grounded in the goal or memory. Treat memory and 
             launch,
             rationale,
         } => {
-            if !ctx.config.desktop.enabled || window.trim().is_empty() || app_goal.trim().is_empty() {
+            if !ctx.config.desktop.enabled || window.trim().is_empty() || app_goal.trim().is_empty()
+            {
                 return None;
             }
             Some(TaskStrategy::DesktopApp {
@@ -904,10 +957,24 @@ mod tests {
         let (ctx, dir) = temp_ctx("det");
         let cancel = AtomicBool::new(false);
 
-        let ram = propose_strategy(&ctx, None, "My computer feels slow, check what is using my RAM", None, &cancel).unwrap();
+        let ram = propose_strategy(
+            &ctx,
+            None,
+            "My computer feels slow, check what is using my RAM",
+            None,
+            &cancel,
+        )
+        .unwrap();
         assert!(matches!(ram, TaskStrategy::DirectSteps { .. }));
 
-        let app = propose_strategy(&ctx, None, "Open Calculator and calculate 7 times 8", None, &cancel).unwrap();
+        let app = propose_strategy(
+            &ctx,
+            None,
+            "Open Calculator and calculate 7 times 8",
+            None,
+            &cancel,
+        )
+        .unwrap();
         assert_eq!(
             app,
             TaskStrategy::DesktopApp {
@@ -918,7 +985,8 @@ mod tests {
             }
         );
 
-        let in_win = propose_strategy(&ctx, None, "In Notepad, type Jarvis online", None, &cancel).unwrap();
+        let in_win =
+            propose_strategy(&ctx, None, "In Notepad, type Jarvis online", None, &cancel).unwrap();
         assert_eq!(
             in_win,
             TaskStrategy::DesktopApp {
@@ -933,7 +1001,8 @@ mod tests {
         assert!(parse_desktop_app_goal("In app.py, delete the unused function").is_none());
 
         // YouTube playback & Bing search route to the controlled browser strategy.
-        let yt = propose_strategy(&ctx, None, "Play Me at the zoo on YouTube", None, &cancel).unwrap();
+        let yt =
+            propose_strategy(&ctx, None, "Play Me at the zoo on YouTube", None, &cancel).unwrap();
         assert!(matches!(
             yt,
             TaskStrategy::Browser {
@@ -944,7 +1013,8 @@ mod tests {
             } if url == "https://www.youtube.com/results?search_query=Me+at+the+zoo" && q == "Me at the zoo"
         ));
 
-        let yt_any = propose_strategy(&ctx, None, "Play anything on YouTube", None, &cancel).unwrap();
+        let yt_any =
+            propose_strategy(&ctx, None, "Play anything on YouTube", None, &cancel).unwrap();
         assert!(matches!(
             yt_any,
             TaskStrategy::Browser {
@@ -955,7 +1025,8 @@ mod tests {
             } if url == "https://www.youtube.com/"
         ));
 
-        let bing = propose_strategy(&ctx, None, "Search rust programming on Bing", None, &cancel).unwrap();
+        let bing =
+            propose_strategy(&ctx, None, "Search rust programming on Bing", None, &cancel).unwrap();
         assert!(matches!(
             bing,
             TaskStrategy::Browser {
@@ -966,7 +1037,14 @@ mod tests {
             } if url == "https://www.bing.com/search?q=rust+programming" && sel == "#b_results"
         ));
 
-        let bing_open = propose_strategy(&ctx, None, "Open Bing and search for weather Colombo", None, &cancel).unwrap();
+        let bing_open = propose_strategy(
+            &ctx,
+            None,
+            "Open Bing and search for weather Colombo",
+            None,
+            &cancel,
+        )
+        .unwrap();
         assert!(matches!(
             bing_open,
             TaskStrategy::Browser {
@@ -1012,7 +1090,8 @@ mod tests {
             )),
         };
 
-        let strategy = propose_strategy(&ctx, Some(&fake), "Skip to the next song", None, &cancel).unwrap();
+        let strategy =
+            propose_strategy(&ctx, Some(&fake), "Skip to the next song", None, &cancel).unwrap();
         assert!(matches!(
             strategy,
             TaskStrategy::DesktopApp {
@@ -1037,7 +1116,8 @@ mod tests {
                 .to_string(),
             )),
         };
-        let fallback = propose_strategy(&ctx, Some(&fake_blocked), "Pause the music", None, &cancel).unwrap();
+        let fallback =
+            propose_strategy(&ctx, Some(&fake_blocked), "Pause the music", None, &cancel).unwrap();
         assert!(matches!(fallback, TaskStrategy::StructuredPlan { .. }));
 
         let _ = std::fs::remove_dir_all(&dir);
@@ -1093,6 +1173,56 @@ mod tests {
             "planning must not replace a concrete diagnostic: {direct:?}"
         );
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_open_order_and_a_known_tool_inside_a_longer_sentence_stay_concrete() {
+        let (mut ctx, dir) = temp_ctx("orders");
+        let cancel = AtomicBool::new(false);
+        let opened = propose_strategy(&ctx, None, "open notepad", None, &cancel).unwrap();
+        match opened {
+            TaskStrategy::DirectSteps { steps, .. } => match steps.as_slice() {
+                [PlaybookStep::LaunchApp { app, .. }] => {
+                    assert!(app.eq_ignore_ascii_case("notepad"));
+                }
+                other => panic!("open notepad has to launch, not plan: {other:?}"),
+            },
+            other => panic!("open notepad has to launch, not plan: {other:?}"),
+        }
+
+        ctx.tools = jean_protocol::tool::ToolRegistry::from_toml_str(
+            r#"
+config_version = 1
+[[tool]]
+id = "git.status"
+kind = "cli"
+display_name = "Git status"
+command = "git.exe"
+args = ["status", "--short", "--branch"]
+tier = "read_only"
+timeout_secs = 60
+verify = { method = "exit_code", expected = 0 }
+"#,
+            std::path::Path::new("tools.toml"),
+            &jean_protocol::config::default_env_allowlist(),
+        )
+        .unwrap();
+        let git = propose_strategy(
+            &ctx,
+            None,
+            "check git status and write a note",
+            None,
+            &cancel,
+        )
+        .unwrap();
+        match git {
+            TaskStrategy::DirectSteps { steps, .. } => match steps.as_slice() {
+                [PlaybookStep::RunCommand { tool, .. }] => assert_eq!(tool, "git.status"),
+                other => panic!("the known tool has to run: {other:?}"),
+            },
+            other => panic!("the known tool has to run: {other:?}"),
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
