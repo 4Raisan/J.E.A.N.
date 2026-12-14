@@ -161,12 +161,8 @@ fn route(
         } else {
             None
         };
-        let report = jean_core::dream::dream(
-            ctx,
-            model.as_deref(),
-            scope.as_deref(),
-            cancel.atomic(),
-        )?;
+        let report =
+            jean_core::dream::dream(ctx, model.as_deref(), scope.as_deref(), cancel.atomic())?;
         println!("result: {}", report.cycle.summary);
         for pb in &report.promoted_playbooks {
             println!("promoted playbook: {pb}");
@@ -249,7 +245,9 @@ fn route(
         }
     }
     if command == "/workspace" {
-        let root = options.workspace.as_deref()
+        let root = options
+            .workspace
+            .as_deref()
             .ok_or_else(|| anyhow::anyhow!("Select a workspace with Browse first."))?;
         return crate::workspace_goal::run(ctx, root, arguments, prompt, cancel);
     }
@@ -267,8 +265,9 @@ fn route(
             url.starts_with("https://") || url.starts_with("http://"),
             "Enter a browser URL (example: /browse https://example.com/)."
         );
-        let expect_non_empty = (!verify_video && url.to_ascii_lowercase().contains("bing.com/search"))
-            .then(|| "#b_results".to_owned());
+        let expect_non_empty = (!verify_video
+            && url.to_ascii_lowercase().contains("bing.com/search"))
+        .then(|| "#b_results".to_owned());
         let request = jean_core::browser::BrowserRequest {
             url: url.to_owned(),
             inspect: expect_non_empty.clone(),
@@ -284,7 +283,12 @@ fn route(
         if let Some(pb) = &report.playback {
             println!(
                 "result: Playing {} ({:.2}s -> {:.2}s, {}x{})\n{}",
-                pb.video_title, pb.start_secs, pb.end_secs, pb.video_width, pb.video_height, report.url
+                pb.video_title,
+                pb.start_secs,
+                pb.end_secs,
+                pb.video_width,
+                pb.video_height,
+                report.url
             );
             if let Some(path) = &report.screenshot {
                 println!("Screenshot: {}", path.display());
@@ -437,7 +441,16 @@ fn route(
     if let Some(workspace) = &workspace_path {
         ctx.config.workspace.root = workspace.display().to_string();
     }
-    let scope = workspace_path.as_ref().map(|p| p.display().to_string());
+    let scope = workspace_path
+        .as_ref()
+        .map(|path| jean_protocol::admission::scope_for_path(path));
+
+    // A file list with no directory is the answer "there are no files", not a
+    // request for a model that is not configured.
+    if workspace_path.is_none() && jean_protocol::admission::lists_workspace_files(goal) {
+        println!("result: There is no workspace directory, so there are no files to list.");
+        return Ok(ExitCode::SUCCESS);
+    }
 
     // 1) KNOWN TASK RECALL: check JEAN's procedural memory (`playbooks`) first.
     if let Some(matched) = jean_core::playbooks::match_known_task(ctx, goal, scope.as_deref())? {
@@ -478,6 +491,17 @@ fn route(
                 cancel,
             )?;
             let elapsed_ms = started.elapsed().as_millis() as i64;
+            if jean_protocol::admission::asks_for_a_note(goal) {
+                let body = if summary.trim().is_empty() {
+                    goal.to_owned()
+                } else {
+                    summary.clone()
+                };
+                match jean_core::memory::add_fact(ctx, &format!("Note: {body}"), scope.as_deref()) {
+                    Ok(_) => println!("note: saved"),
+                    Err(error) => println!("note: not saved ({error})"),
+                }
+            }
             if code == ExitCode::SUCCESS {
                 let _ = jean_core::dream::observe_episode(
                     ctx,
@@ -559,7 +583,12 @@ fn route(
             if let Some(pb) = &report.playback {
                 println!(
                     "result: Playing {} ({:.2}s -> {:.2}s, {}x{})\n{}",
-                    pb.video_title, pb.start_secs, pb.end_secs, pb.video_width, pb.video_height, report.url
+                    pb.video_title,
+                    pb.start_secs,
+                    pb.end_secs,
+                    pb.video_width,
+                    pb.video_height,
+                    report.url
                 );
                 if let Some(path) = &report.screenshot {
                     println!("Screenshot: {}", path.display());

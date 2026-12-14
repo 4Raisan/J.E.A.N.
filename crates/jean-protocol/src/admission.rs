@@ -88,6 +88,44 @@ pub fn route_task(class: StrategyClass, workspace: WorkspaceChoice, goal: &str) 
     Route::CoveredPlan
 }
 
+/// The order asks for a note to be kept. A missing folder does not cancel that.
+pub fn asks_for_a_note(goal: &str) -> bool {
+    let lower = goal.to_ascii_lowercase();
+    ["write a note", "write note", "make a note", "save a note"]
+        .iter()
+        .any(|phrase| lower.contains(phrase))
+}
+
+/// A workspace path with the Windows `\\?\` prefix removed, so a note saved
+/// during a task is the same scope a person types later.
+pub fn scope_for_path(path: &std::path::Path) -> String {
+    let text = path.display().to_string().replace('/', "\\");
+    if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = text.strip_prefix(r"\\?\") {
+        rest.to_owned()
+    } else {
+        text
+    }
+}
+
+/// The whole order is "list the workspace files", and nothing else.
+pub fn lists_workspace_files(goal: &str) -> bool {
+    let lower = goal
+        .trim()
+        .trim_end_matches(['.', '!', '?'])
+        .to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "list files in the workspace"
+            | "list files in workspace"
+            | "list workspace files"
+            | "list the workspace files"
+            | "list the files in the workspace"
+            | "list the files in my workspace"
+    )
+}
+
 /// A clarify stops the task only when the goal is a question with no imperative.
 pub fn clarify_blocks_task(goal: &str) -> bool {
     let trimmed = goal.trim();
@@ -408,5 +446,19 @@ mod tests {
         assert!(opening_the_window_finishes_the_goal("   "));
         assert!(!opening_the_window_finishes_the_goal("click 2 plus 2"));
         assert!(!opening_the_window_finishes_the_goal("pause"));
+    }
+
+    #[test]
+    fn a_note_and_a_file_list_are_named_orders() {
+        assert!(asks_for_a_note("check git status and write a note"));
+        assert!(!asks_for_a_note("open notepad"));
+        assert!(lists_workspace_files("list files in the workspace"));
+        assert!(!lists_workspace_files(
+            "list files in the workspace and delete them"
+        ));
+        assert_eq!(
+            scope_for_path(std::path::Path::new(r"\\?\C:\work\notes")),
+            r"C:\work\notes"
+        );
     }
 }

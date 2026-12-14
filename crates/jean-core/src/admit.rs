@@ -38,7 +38,13 @@ pub fn try_concrete(
     }
 
     let workspace = workspace_dir(ctx);
-    let scope = workspace.as_ref().map(|p| p.display().to_string());
+    let scope = workspace
+        .as_ref()
+        .map(|path| jean_protocol::admission::scope_for_path(path));
+    if jean_protocol::admission::lists_workspace_files(goal) && workspace.is_none() {
+        return Ok(Some(TaskState::Succeeded));
+    }
+
     if let Some(matched) = playbooks::match_known_task(ctx, goal, scope.as_deref())? {
         // A known task that still has work inside a window is not finished by
         // opening the app. Refuse before any earlier step can be reported as
@@ -66,7 +72,13 @@ pub fn try_concrete(
             return Err(window_work_was_not_done());
         }
     }
-    run_actions(ctx, &actions_from_strategy(&strategy), prompter)
+    let state = run_actions(ctx, &actions_from_strategy(&strategy), prompter)?;
+    if matches!(state, Some(TaskState::Succeeded))
+        && jean_protocol::admission::asks_for_a_note(goal)
+    {
+        let _ = crate::memory::add_fact(ctx, &format!("Note: {goal}"), scope.as_deref());
+    }
+    Ok(state)
 }
 
 fn playbook_leaves_window_work(steps: &[PlaybookStep]) -> bool {
