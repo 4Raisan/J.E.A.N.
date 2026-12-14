@@ -268,14 +268,12 @@ fn run_actions(
     }
     let mut last = None;
     for action in actions {
-        match run_action(ctx, action, prompter) {
-            Ok(state) => last = Some(state),
-            Err(error) => {
-                if last.is_none() {
-                    return Err(error);
-                }
-                return Ok(last);
-            }
+        // A later error used to be thrown away when an earlier step had
+        // already succeeded. The sequence then reported that success.
+        let state = run_action(ctx, action, prompter)?;
+        match jean_protocol::admission::after_step(state) {
+            jean_protocol::admission::AfterStep::KeepGoing => last = Some(state),
+            jean_protocol::admission::AfterStep::Stop(state) => return Ok(Some(state)),
         }
     }
     Ok(last)
