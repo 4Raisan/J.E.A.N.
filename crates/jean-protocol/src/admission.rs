@@ -6,6 +6,8 @@
 //! worker, the desktop route, and the voice session. None of them grants a
 //! permission; they only choose whether work continues.
 
+use crate::TaskState;
+
 /// What a caller can say about a workspace path without touching policy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WorkspaceChoice {
@@ -190,6 +192,37 @@ pub struct VoiceEffect {
     pub busy: bool,
 }
 
+/// What to do after one concrete step has a state.
+///
+/// A step that is not [`TaskState::Succeeded`] ends the sequence. The caller
+/// must report that state, not an earlier success, and must not run the next step.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AfterStep {
+    /// This step succeeded. Another step may run.
+    KeepGoing,
+    /// This step did not succeed. This state is the result of the sequence.
+    Stop(TaskState),
+}
+
+/// Decide whether the next concrete step may run.
+pub fn after_step(state: TaskState) -> AfterStep {
+    if state == TaskState::Succeeded {
+        AfterStep::KeepGoing
+    } else {
+        AfterStep::Stop(state)
+    }
+}
+
+/// Opening the window is the whole desktop goal only when the goal names no
+/// further work inside that window.
+///
+/// "Open Calculator" can finish by launching Calculator. "Open Calculator and
+/// click 2 plus 2" cannot: the click was not performed, so a launch is not
+/// the outcome.
+pub fn opening_the_window_finishes_the_goal(goal: &str) -> bool {
+    goal.trim().is_empty()
+}
+
 /// Apply a barge-in, an interrupt, or a capture deadline.
 pub fn voice_effect(state: &VoiceTurnState, action: VoiceAction) -> VoiceEffect {
     let mut effect = VoiceEffect {
@@ -333,5 +366,47 @@ mod tests {
         assert!(!refusal_ends_voice_session("capture cancelled"));
         assert!(!refusal_ends_voice_session("push-to-talk deadline expired"));
         assert!(refusal_ends_voice_session("voice is not configured"));
+    }
+
+    #[test]
+    fn a_step_that_did_not_succeed_ends_the_sequence() {
+        assert_eq!(after_step(TaskState::Succeeded), AfterStep::KeepGoing);
+        assert_eq!(
+            after_step(TaskState::Failed),
+            AfterStep::Stop(TaskState::Failed)
+        );
+        assert_eq!(
+            after_step(TaskState::Cancelled),
+            AfterStep::Stop(TaskState::Cancelled)
+        );
+        assert_eq!(
+            after_step(TaskState::NeedsAttention),
+            AfterStep::Stop(TaskState::NeedsAttention)
+        );
+
+        // An earlier success is not the outcome once a later step has stopped.
+        let mut outcome = None;
+        for state in [
+            TaskState::Succeeded,
+            TaskState::Failed,
+            TaskState::Succeeded,
+        ] {
+            match after_step(state) {
+                AfterStep::KeepGoing => outcome = Some(state),
+                AfterStep::Stop(state) => {
+                    outcome = Some(state);
+                    break;
+                }
+            }
+        }
+        assert_eq!(outcome, Some(TaskState::Failed));
+    }
+
+    #[test]
+    fn opening_a_window_does_not_finish_a_goal_that_still_names_work() {
+        assert!(opening_the_window_finishes_the_goal(""));
+        assert!(opening_the_window_finishes_the_goal("   "));
+        assert!(!opening_the_window_finishes_the_goal("click 2 plus 2"));
+        assert!(!opening_the_window_finishes_the_goal("pause"));
     }
 }
