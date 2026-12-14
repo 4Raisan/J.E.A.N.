@@ -992,6 +992,74 @@ class DesktopRegressionTests(unittest.TestCase):
                 finally:
                     overlay.close()
 
+    def test_24_first_open_guide_shows_once_on_a_fresh_data_dir(self):
+        from PyQt6.QtCore import QSettings
+
+        previous = os.environ.get("JEAN_DATA_DIR")
+        with tempfile.TemporaryDirectory(prefix="jean-guide-") as tmp:
+            data = Path(tmp) / "data"
+            data.mkdir()
+            ini_path = Path(tmp) / "desktop.ini"
+            os.environ["JEAN_DATA_DIR"] = str(data)
+
+            def make_settings(*_args, **_kwargs):
+                return QSettings(str(ini_path), QSettings.Format.IniFormat)
+
+            try:
+                with mock.patch.object(JEAN_DESKTOP, "QSettings", side_effect=make_settings):
+                    overlay = JEAN_DESKTOP.Overlay()
+                    try:
+                        overlay.show()
+                        guide = JEAN_DESKTOP.first_guide.maybe_show(overlay)
+                        self.app.processEvents()
+                        self.assertIsNotNone(guide)
+                        self.assertTrue(guide.isVisible())
+                        self.assertEqual(guide.heading.text(), "Talk or type")
+                        self.assertFalse(guide.picture.pixmap().isNull())
+                        self.assertFalse(overlay.reactor.isHidden())
+                        self.assertEqual(overlay.experience, "simple")
+                        self.assertTrue(overlay.mode_btn.isHidden())
+                        self.assertTrue(overlay.more_button.isHidden())
+                        seen = [guide.heading.text()]
+                        while guide.next.text() != "Done":
+                            guide.next.click()
+                            self.app.processEvents()
+                            seen.append(guide.heading.text())
+                            self.assertFalse(guide.picture.pixmap().isNull())
+                        self.assertEqual(
+                            seen,
+                            [
+                                "Talk or type",
+                                "Simple stays small",
+                                "Name a real job",
+                                "A model is for new sentences",
+                            ],
+                        )
+                        guide.next.click()
+                        self.app.processEvents()
+                        self.assertFalse(guide.isVisible())
+                        self.assertTrue((data / "first-guide-dismissed").is_file())
+                        self.assertFalse(overlay.reactor.isHidden())
+                    finally:
+                        overlay.close()
+
+                    again = JEAN_DESKTOP.Overlay()
+                    try:
+                        again.show()
+                        repeat = JEAN_DESKTOP.first_guide.maybe_show(again)
+                        self.app.processEvents()
+                        self.assertIsNone(repeat)
+                        self.assertFalse(again.reactor.isHidden())
+                        self.assertEqual(again.experience, "simple")
+                        self.assertTrue(again.mode_btn.isHidden())
+                    finally:
+                        again.close()
+            finally:
+                if previous is None:
+                    os.environ.pop("JEAN_DATA_DIR", None)
+                else:
+                    os.environ["JEAN_DATA_DIR"] = previous
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -35,6 +35,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import urlencode
 
+import first_guide
 import voice_bench
 import gemini_listening
 import jean_exe
@@ -3097,4 +3098,5 @@ if __name__ == "__main__":
     window.show()
     window.raise_()
     window.activateWindow()
+    first_guide.maybe_show(window)
     sys.exit(app.exec())
