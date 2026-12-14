@@ -17,9 +17,9 @@ ArchitecturesAllowed=x64
 ArchitecturesInstallIn64BitMode=x64
 
 [Files]
-Source: "..\..\target\release\jean.exe"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesn'texist
-Source: "..\..\target\release\jean-tray.exe"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesn'texist
-Source: "..\..\target\release\jean-voice.exe"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesn'texist
+Source: "..\..\target\release\jean.exe"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
+Source: "..\..\target\release\jean-tray.exe"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
+Source: "..\..\target\release\jean-voice.exe"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
 Source: "..\..\Open JEAN Desktop.cmd"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\Open JEAN.cmd"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\config\defaults.toml"; DestDir: "{app}\config"; Flags: ignoreversion
