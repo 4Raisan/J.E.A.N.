@@ -1,0 +1,211 @@
+{
+  "version": "0.1.0-beta.3",
+  "dependencies": [
+    {
+      "id": "desktop-files",
+      "title": "Desktop and voice files",
+      "critical": true,
+      "size": "small",
+      "platforms": ["windows", "linux"],
+      "needed_because": "Open JEAN Desktop.cmd runs the overlay, and Talk runs the voice scripts next to it.",
+      "check": {
+        "kind": "files",
+        "paths": [
+          "tools/jean-desktop/jean-desktop.py",
+          "tools/jean-desktop/voice_capture.py",
+          "tools/jean-desktop/voice_bench.py",
+          "tools/jean-desktop/speech_playback.py",
+          "tools/jean-desktop/model_settings.py",
+          "tools/ocr-sidecar/rapidocr_sidecar.py",
+          "9 - Local Whisper and Windows Speech/speech.py",
+          "2 - Streaming Dictation/dictate.py"
+        ]
+      },
+      "repair": {"kind": "none"},
+      "recommendation": "These files ship inside the J.E.A.N. setup and the portable package. Unpack the package again."
+    },
+    {
+      "id": "python",
+      "title": "Python 3.12 or newer",
+      "critical": true,
+      "size": "large",
+      "platforms": ["windows", "linux"],
+      "needed_because": "The desktop overlay, the voice launchers, and the OCR sidecar are Python.",
+      "check": {"kind": "python-at-least", "version": [3, 12]},
+      "repair": {
+        "kind": "python-installer",
+        "windows": {
+          "url": "https://www.python.org/ftp/python/3.12.10/python-3.12.10-amd64.exe",
+          "sha256": "67b5635e80ea51072b87941312d00ec8927c4db9ba18938f7ad2d27b328b95fb",
+          "args": ["/quiet", "InstallAllUsers=0", "PrependPath=1", "Include_pip=1", "Include_launcher=1", "Include_test=0"]
+        }
+      },
+      "recommendation": "Install Python 3.12 or newer from https://www.python.org/downloads/ and include the py launcher. Then start J.E.A.N. again."
+    },
+    {
+      "id": "uv",
+      "title": "uv",
+      "critical": true,
+      "size": "small",
+      "platforms": ["windows", "linux"],
+      "needed_because": "voice_bench.py and the voice launchers run capture and recognition through uv.",
+      "check": {"kind": "uv-ready"},
+      "repair": {
+        "kind": "uv-binary",
+        "bundle": {
+          "windows": "bundled/uv/uv.exe",
+          "linux": "bundled/uv/uv"
+        },
+        "download": {
+          "windows": {
+            "url": "https://github.com/astral-sh/uv/releases/download/0.13.15/uv-x86_64-pc-windows-msvc.zip",
+            "sha256": "acd56d3aa1f34368c52f7f5d3230abdf3e17f43247c396c0096821f5219b5c6c"
+          },
+          "linux": {
+            "url": "https://github.com/astral-sh/uv/releases/download/0.13.15/uv-x86_64-unknown-linux-gnu.tar.gz",
+            "sha256": "0bfe1e1319fcf977189b2cae1e39de6525f9412714a580b5c6d209d03e7dceab"
+          }
+        }
+      },
+      "recommendation": "Install uv and start J.E.A.N. again. Voice capture and local recognition need it."
+    },
+    {
+      "id": "runtime",
+      "title": "J.E.A.N. runtime",
+      "critical": true,
+      "size": "small",
+      "platforms": ["windows", "linux"],
+      "needed_because": "PyQt6, keyring, and the OCR package are installed into a runtime the launcher starts.",
+      "check": {"kind": "runtime-python"},
+      "repair": {"kind": "uv-venv"},
+      "recommendation": "Start J.E.A.N. again so setup can recreate the runtime. If it still fails, install Python 3.12 and uv, then start J.E.A.N. again."
+    },
+    {
+      "id": "keyring",
+      "title": "keyring",
+      "critical": true,
+      "size": "small",
+      "platforms": ["windows", "linux"],
+      "needed_because": "model_settings.py stores provider keys with keyring.",
+      "check": {"kind": "python-import", "modules": ["keyring"]},
+      "repair": {"kind": "pip", "packages": ["keyring"], "wheels": "bundled/wheels"},
+      "recommendation": "Install keyring into the J.E.A.N. runtime and start J.E.A.N. again."
+    },
+    {
+      "id": "websockets",
+      "title": "websockets",
+      "critical": false,
+      "size": "small",
+      "platforms": ["windows", "linux"],
+      "needed_because": "Gemini Live imports websockets when that listening backend is used.",
+      "check": {"kind": "python-import", "modules": ["websockets"]},
+      "repair": {"kind": "pip", "packages": ["websockets>=14"], "wheels": "bundled/wheels"},
+      "recommendation": "Install websockets into the J.E.A.N. runtime. Gemini Live needs it. Local recognition does not."
+    },
+    {
+      "id": "pyqt6",
+      "title": "PyQt6",
+      "critical": true,
+      "size": "large",
+      "platforms": ["windows"],
+      "needed_because": "jean-desktop.py imports PyQt6 before the window is shown.",
+      "check": {"kind": "python-import", "modules": ["PyQt6"]},
+      "repair": {"kind": "pip", "packages": ["PyQt6"], "wheels": "bundled/wheels"},
+      "recommendation": "Install PyQt6 into the J.E.A.N. runtime and start J.E.A.N. again."
+    },
+    {
+      "id": "voice-capture",
+      "title": "Microphone capture packages",
+      "critical": true,
+      "size": "large",
+      "platforms": ["windows", "linux"],
+      "needed_because": "voice_capture.py imports sounddevice and numpy, and the desktop launches it with uv run --offline.",
+      "check": {
+        "kind": "uv-import",
+        "packages": ["sounddevice==0.5.6", "numpy==2.5.4"],
+        "statement": "import sounddevice, numpy"
+      },
+      "repair": {"kind": "uv-warm"},
+      "recommendation": "Connect to the network and start J.E.A.N. again so setup can fetch sounddevice 0.5.6 and numpy 2.5.4."
+    },
+    {
+      "id": "whisper-packages",
+      "title": "Whisper packages",
+      "critical": true,
+      "size": "large",
+      "platforms": ["windows", "linux"],
+      "needed_because": "The desktop default recognizer is project 9, launched with uv run --offline.",
+      "check": {
+        "kind": "uv-import",
+        "packages": ["faster-whisper==1.2.1", "scipy", "sounddevice"],
+        "statement": "import faster_whisper, scipy, sounddevice"
+      },
+      "repair": {"kind": "uv-warm"},
+      "recommendation": "Connect to the network and start J.E.A.N. again so setup can fetch faster-whisper 1.2.1, scipy, and sounddevice."
+    },
+    {
+      "id": "whisper-model",
+      "title": "Whisper base.en model",
+      "critical": true,
+      "size": "large",
+      "platforms": ["windows", "linux"],
+      "needed_because": "speech.py refuses to transcribe until base.en model.bin is on disk.",
+      "check": {"kind": "whisper-model"},
+      "repair": {
+        "kind": "whisper-setup",
+        "packages": ["faster-whisper==1.2.1", "scipy", "sounddevice"]
+      },
+      "recommendation": "Connect to the network and start J.E.A.N. again so setup can download the English Whisper model. You can also run speech.py --setup in the Local Whisper folder."
+    },
+    {
+      "id": "rapidocr",
+      "title": "RapidOCR sidecar package",
+      "critical": false,
+      "size": "large",
+      "platforms": ["windows", "linux"],
+      "needed_because": "rapidocr_sidecar.py imports rapidocr_onnxruntime when OCR is asked for.",
+      "check": {"kind": "python-import", "modules": ["rapidocr_onnxruntime"]},
+      "repair": {"kind": "pip", "packages": ["rapidocr-onnxruntime"], "wheels": "bundled/wheels"},
+      "recommendation": "Install rapidocr-onnxruntime into the J.E.A.N. runtime. Screen text extraction needs it. The rest of J.E.A.N. does not."
+    },
+    {
+      "id": "project2-models",
+      "title": "Project 2 voice models",
+      "critical": false,
+      "size": "large",
+      "platforms": ["windows"],
+      "needed_because": "dictate.py reads %APPDATA%\\VoiceAssistant\\models\\asr and asr2.",
+      "check": {"kind": "project2-models"},
+      "repair": {"kind": "none"},
+      "recommendation": "Project 2 needs one tokens.txt plus int8 encoder, decoder, and joiner files under %APPDATA%\\VoiceAssistant\\models\\asr and asr2. The desktop retries the same clip with Whisper when those folders are missing. Setup does not download the streaming Zipformer archive, because its decoder file is not int8 and would not satisfy dictate.py."
+    },
+    {
+      "id": "windows-binaries",
+      "title": "jean.exe and jean-tray.exe",
+      "critical": true,
+      "size": "small",
+      "platforms": ["windows"],
+      "needed_because": "The overlay starts jean.exe for tasks and speech, and the tray shortcut starts jean-tray.exe.",
+      "check": {
+        "kind": "all-groups",
+        "groups": [
+          ["jean.exe", "target/release/jean.exe", "target/debug/jean.exe"],
+          ["jean-tray.exe", "target/release/jean-tray.exe", "target/debug/jean-tray.exe"]
+        ]
+      },
+      "repair": {"kind": "none"},
+      "recommendation": "jean.exe and jean-tray.exe are not in this copy. Build them on Windows from an x64 Visual Studio developer shell with: cargo build --release --locked --bin jean --bin jean-tray. Copy both files next to Open JEAN Desktop.cmd and start J.E.A.N. again."
+    },
+    {
+      "id": "installed-browser",
+      "title": "Chrome, Edge, or Brave",
+      "critical": false,
+      "size": "large",
+      "platforms": ["windows"],
+      "needed_because": "Browser tasks drive an installed Chrome, Edge, or Brave.",
+      "check": {"kind": "browser"},
+      "repair": {"kind": "none"},
+      "recommendation": "Install Google Chrome, Microsoft Edge, or Brave. J.E.A.N. does not download a browser."
+    }
+  ]
+}
