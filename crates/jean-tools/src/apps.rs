@@ -305,6 +305,65 @@ impl DiscoveryOutcome {
         }
         self.candidates.first().filter(|c| c.is_launchable())
     }
+
+    /// The Windows system copy, when every launchable hit is the same program.
+    ///
+    /// `notepad` on this machine is `System32\notepad.exe`, `Windows\notepad.exe`,
+    /// and the Store alias. Those are one program, so the order is the system
+    /// copy. Two different display names that share a file name stay unresolved:
+    /// path order is not a choice, and [`Self::sole_launchable`] still returns
+    /// nothing for them.
+    pub fn same_program_target(&self) -> Option<&AppCandidate> {
+        let launchable: Vec<&AppCandidate> = self
+            .candidates
+            .iter()
+            .filter(|candidate| candidate.is_launchable())
+            .collect();
+        if launchable.len() < 2 {
+            return None;
+        }
+        let file_name = |candidate: &AppCandidate| {
+            candidate
+                .exe_path
+                .as_ref()?
+                .file_name()
+                .map(|name| name.to_string_lossy().to_ascii_lowercase())
+        };
+        let display = |candidate: &AppCandidate| candidate.display_name.trim().to_ascii_lowercase();
+        let first_file = file_name(launchable[0])?;
+        let first_display = display(launchable[0]);
+        if launchable.iter().any(|candidate| {
+            file_name(candidate).as_deref() != Some(first_file.as_str())
+                || display(candidate) != first_display
+        }) {
+            return None;
+        }
+        let stem = first_file.trim_end_matches(".exe");
+        let query = self.query.trim().to_ascii_lowercase();
+        if query != stem && query != first_display && query != first_file {
+            return None;
+        }
+        let system: Vec<&AppCandidate> = launchable
+            .into_iter()
+            .filter(|candidate| {
+                let text = candidate
+                    .exe_path
+                    .as_ref()
+                    .map(|path| {
+                        path.to_string_lossy()
+                            .replace('/', "\\")
+                            .to_ascii_lowercase()
+                    })
+                    .unwrap_or_default();
+                text.contains("\\windows\\system32\\") || text.contains("\\windows\\syswow64\\")
+            })
+            .collect();
+        if system.len() == 1 {
+            Some(system[0])
+        } else {
+            None
+        }
+    }
 }
 
 /// Bounds for one discovery run.

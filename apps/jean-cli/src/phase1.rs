@@ -411,7 +411,9 @@ fn print_resolution(
         return Ok(());
     };
     let candidate = match pick {
-        None => outcome.sole_launchable(),
+        None => outcome
+            .sole_launchable()
+            .or_else(|| outcome.same_program_target()),
         Some(index) => index
             .checked_sub(1)
             .and_then(|position| outcome.candidates.get(position))

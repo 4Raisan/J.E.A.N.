@@ -474,6 +474,29 @@ fn several_matches_launch_nothing_and_name_every_one_of_them() {
 }
 
 #[test]
+fn the_windows_copy_of_one_program_is_the_order() {
+    let mut outcome = outcome_with(vec![
+        candidate("notepad", r"C:\Windows\notepad.exe", false),
+        candidate("notepad", r"C:\Windows\System32\notepad.exe", false),
+        candidate(
+            "notepad",
+            r"C:\Users\me\AppData\Local\Microsoft\WindowsApps\notepad.exe",
+            false,
+        ),
+    ]);
+    outcome.query = "notepad".to_owned();
+    let chosen = choose_candidate(&outcome, None).expect("one program has one system copy");
+    assert!(
+        chosen
+            .exe_path
+            .unwrap()
+            .to_string_lossy()
+            .to_ascii_lowercase()
+            .contains("system32"),
+        "the system copy is the order"
+    );
+}
+
 fn one_launchable_match_is_the_answer_and_a_broken_shortcut_is_not() {
     let good = outcome_with(vec![candidate(
         "Calculator",

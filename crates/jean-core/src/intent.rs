@@ -618,6 +618,7 @@ pub fn choose_candidate(
     match pick {
         None => outcome
             .sole_launchable()
+            .or_else(|| outcome.same_program_target())
             .cloned()
             .ok_or_else(|| describe_ambiguity(outcome)),
         Some(index) => {
