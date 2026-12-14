@@ -19,7 +19,16 @@
 /config/tools.toml
 /config/*.local.toml
 
+# Built setup packages. The release uploads these; they are not source.
+/dist/
+
+# Small dependency files filled in by tools/install/package_release.py.
+/bundled/wheels/
+/bundled/uv/
+
 # Editor and OS noise
+__pycache__/
+*.pyc
 .vscode/
 .idea/
 *.swp
