@@ -4,6 +4,7 @@ import json
 import threading
 
 from PyQt6.QtCore import QSignalBlocker, Qt, QTimer, pyqtSignal
+from PyQt6.QtGui import QFont
 from PyQt6.QtWidgets import (
     QAbstractItemView, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFormLayout,
     QGridLayout, QHBoxLayout, QLabel, QLineEdit, QListWidget, QListWidgetItem, QMenu,
@@ -11,6 +12,41 @@ from PyQt6.QtWidgets import (
 )
 
 LAYOUT_KEY = "overlay/sections-v1"
+
+
+def positive_point_size(font, fallback=10):
+    """Return a point size QFont.setPointSize will accept.
+
+    A font sized in pixels reports pointSize() == -1. Passing that to
+    setPointSize logs "Point size <= 0 (-1)" and leaves the font unchanged.
+    """
+    size = font.pointSize()
+    if size > 0:
+        return size
+    pixel = font.pixelSize()
+    if pixel > 0:
+        return max(1, int(round(pixel * 72 / 96)))
+    return fallback if fallback > 0 else 10
+
+
+def repair_font(font, fallback=10):
+    size = positive_point_size(font, fallback)
+    if font.pointSize() == size:
+        return font
+    repaired = QFont(font)
+    repaired.setPointSize(size)
+    return repaired
+
+
+def enforce_positive_fonts(root, fallback=10):
+    widgets = [root]
+    find_children = getattr(root, "findChildren", None)
+    if find_children is not None:
+        widgets.extend(find_children(QWidget))
+    for widget in widgets:
+        font = widget.font()
+        if font.pointSize() <= 0:
+            widget.setFont(repair_font(font, fallback))
 
 
 def read_layout(settings, sections):
@@ -222,16 +258,16 @@ class SettingsDialog(QDialog):
                                background: #181c2c; padding: 6px; }
             QTabBar::tab { background: #1d2236; color: #b9b5e8; padding: 7px 14px;
                            border-top-left-radius: 8px; border-top-right-radius: 8px;
-                           margin-right: 4px; font-size: 11px; }
+                           margin-right: 4px; font-size: 11pt; }
             QTabBar::tab:selected { background: #2d2952; color: #ffffff; font-weight: 600; }
-            QLabel { color: #e8e6ff; font-size: 12px; }
-            QCheckBox { color: #e8e6ff; spacing: 8px; font-size: 12px; }
+            QLabel { color: #e8e6ff; font-size: 12pt; }
+            QCheckBox { color: #e8e6ff; spacing: 8px; font-size: 12pt; }
             QLineEdit, QComboBox, QPlainTextEdit {
                 background: #101320; color: #f6f5ff; border: 1px solid rgba(205, 200, 255, 42);
-                border-radius: 8px; padding: 6px 8px; font-size: 12px;
+                border-radius: 8px; padding: 6px 8px; font-size: 12pt;
             }
             QPushButton { background: #262a42; color: #e9e6ff; border: 1px solid rgba(205, 200, 255, 48);
-                          border-radius: 8px; padding: 6px 12px; font-size: 11px; }
+                          border-radius: 8px; padding: 6px 12px; font-size: 11pt; }
             QPushButton:hover { background: #3b3563; }
         """)
 
@@ -355,7 +391,7 @@ class SettingsDialog(QDialog):
             "(such as YouTube or Bing) always ask for explicit approval even when YOLO is on."
         )
         safety_note.setWordWrap(True)
-        safety_note.setStyleSheet("color: #9da6c4; font-size: 11px;")
+        safety_note.setStyleSheet("color: #9da6c4; font-size: 11pt;")
         safety_box.addWidget(safety_note)
 
         self.status_view = QPlainTextEdit()
@@ -418,6 +454,7 @@ class SettingsDialog(QDialog):
         self.status_ready.connect(self.status_view.setPlainText)
         self.memory_ready.connect(self.memory_view.setPlainText)
         self.sync_from_overlay()
+        enforce_positive_fonts(self)
 
     def showEvent(self, event):
         super().showEvent(event)

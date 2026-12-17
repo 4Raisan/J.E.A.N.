@@ -1061,5 +1061,71 @@ class DesktopRegressionTests(unittest.TestCase):
                     os.environ["JEAN_DATA_DIR"] = previous
 
 
+    def test_25_font_point_size_stays_positive(self):
+        from PyQt6.QtCore import qInstallMessageHandler
+        from PyQt6.QtGui import QFont
+        from PyQt6.QtWidgets import QWidget
+
+        pixel_font = QFont()
+        pixel_font.setPixelSize(16)
+        self.assertLessEqual(pixel_font.pointSize(), 0)
+        self.assertEqual(desktop_panels.positive_point_size(pixel_font), 12)
+        self.assertGreater(desktop_panels.repair_font(pixel_font).pointSize(), 0)
+
+        class Unsized:
+            def pointSize(self):
+                return -1
+
+            def pixelSize(self):
+                return 0
+
+        self.assertEqual(desktop_panels.positive_point_size(Unsized(), 0), 10)
+
+        warnings = []
+
+        def capture(_mode, _context, message):
+            warnings.append(message)
+
+        previous = os.environ.get("JEAN_DATA_DIR")
+        with tempfile.TemporaryDirectory(prefix="jean-font-") as tmp:
+            os.environ["JEAN_DATA_DIR"] = tmp
+            handler = qInstallMessageHandler(capture)
+            try:
+                overlay = JEAN_DESKTOP.Overlay()
+                try:
+                    overlay.show()
+                    self.app.processEvents()
+                    guide = JEAN_DESKTOP.first_guide.maybe_show(overlay)
+                    self.app.processEvents()
+                    overlay.show_settings()
+                    self.app.processEvents()
+                    widgets = [overlay, guide, overlay.settings_dialog]
+                    widgets.extend(overlay.findChildren(QWidget))
+                    if guide is not None:
+                        widgets.extend(guide.findChildren(QWidget))
+                    for widget in widgets:
+                        if widget is None:
+                            continue
+                        self.assertGreater(
+                            widget.font().pointSize(),
+                            0,
+                            widget.objectName() or widget.__class__.__name__,
+                        )
+                finally:
+                    if overlay.settings_dialog is not None:
+                        overlay.settings_dialog.close()
+                    overlay.close()
+            finally:
+                qInstallMessageHandler(handler)
+                if previous is None:
+                    os.environ.pop("JEAN_DATA_DIR", None)
+                else:
+                    os.environ["JEAN_DATA_DIR"] = previous
+        self.assertFalse(
+            [message for message in warnings if "setPointSize" in message or "Point size" in message],
+            warnings,
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

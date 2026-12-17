@@ -40,7 +40,10 @@ import voice_bench
 import gemini_listening
 import jean_exe
 import model_settings
-from desktop_panels import AudioControls, LAYOUT_KEY, LayoutEditor, SettingsDialog, read_layout
+from desktop_panels import (
+    AudioControls, LAYOUT_KEY, LayoutEditor, SettingsDialog,
+    enforce_positive_fonts, read_layout, repair_font,
+)
 from audio_meter import PlaybackMeter
 from workspace_trash import WorkspaceTrash
 
@@ -870,21 +873,22 @@ class Overlay(QWidget):
         self.setStyleSheet("""
             #card { background: rgba(24, 28, 44, 242); border: 1px solid rgba(183, 178, 242, 48); border-radius: 22px; }
             QLabel { background: transparent; color: #f5f4ff; border: none; }
-            #badge { color: #c8bfff; font-size: 11px; font-weight: 700; letter-spacing: 2px; }
-            #status { color: #91dfc5; font-size: 10px; font-weight: 700; }
-            #title { font-size: 17px; font-weight: 700; }
-            #detail { color: #adb5cd; font-size: 12px; }
-            #note { color: #8f9ab5; font-size: 10px; }
-            QLineEdit { color: #f8f7ff; background: rgba(255,255,255,14); border: 1px solid rgba(205,200,255,38); border-radius: 14px; padding: 8px 12px; font-size: 12px; }
+            #badge { color: #c8bfff; font-size: 11pt; font-weight: 700; letter-spacing: 2px; }
+            #status { color: #91dfc5; font-size: 10pt; font-weight: 700; }
+            #title { font-size: 17pt; font-weight: 700; }
+            #detail { color: #adb5cd; font-size: 12pt; }
+            #note { color: #8f9ab5; font-size: 10pt; }
+            QLineEdit { color: #f8f7ff; background: rgba(255,255,255,14); border: 1px solid rgba(205,200,255,38); border-radius: 14px; padding: 8px 12px; font-size: 12pt; }
             QLineEdit:focus { border: 1px solid #a79aff; }
-            #toggle { background: rgba(24,28,44,230); color: #e7e2ff; border: 1px solid rgba(205,200,255,50); border-radius: 15px; padding: 7px 18px; font-size: 11px; }
+            #toggle { background: rgba(24,28,44,230); color: #e7e2ff; border: 1px solid rgba(205,200,255,50); border-radius: 15px; padding: 7px 18px; font-size: 11pt; }
             #toggle:hover { background: #403b68; }
-            #send { background: #a99aff; color: #17152c; border: none; border-radius: 15px; font-size: 21px; font-weight: bold; min-width: 38px; min-height: 38px; }
+            #send { background: #a99aff; color: #17152c; border: none; border-radius: 15px; font-size: 21pt; font-weight: bold; min-width: 38px; min-height: 38px; }
             #send:hover { background: #c3b9ff; }
-            #mini { background: rgba(255,255,255,10); color: #cfc9ff; border: 1px solid rgba(205,200,255,40); border-radius: 11px; padding: 4px 9px; font-size: 10px; }
+            #mini { background: rgba(255,255,255,10); color: #cfc9ff; border: 1px solid rgba(205,200,255,40); border-radius: 11px; padding: 4px 9px; font-size: 10pt; }
             #mini:hover { background: #3a3560; }
             #mini:disabled { color: #6d7390; border-color: rgba(205,200,255,18); }
         """)
+        enforce_positive_fonts(self)
         self.detail.ensurePolished()
         self.detail.setMaximumHeight(self.detail.fontMetrics().lineSpacing() * 5 + 6)
         self.talk.ensurePolished()
@@ -3093,6 +3097,7 @@ class Overlay(QWidget):
 
 if __name__ == "__main__":
     app = QApplication(sys.argv)
+    app.setFont(repair_font(app.font()))
     window = Overlay()
     window.toggle_message()
     window.show()

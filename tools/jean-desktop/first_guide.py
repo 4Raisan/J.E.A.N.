@@ -6,6 +6,8 @@ from PyQt6.QtCore import Qt
 from PyQt6.QtGui import QPixmap
 from PyQt6.QtWidgets import QDialog, QHBoxLayout, QLabel, QPushButton, QVBoxLayout
 
+from desktop_panels import enforce_positive_fonts
+
 HERE = Path(__file__).resolve().parent
 MARK = "first-guide-dismissed"
 
@@ -61,13 +63,14 @@ class FirstOpenGuide(QDialog):
         self.setStyleSheet(
             "QDialog { background: #181c2c; }"
             "QLabel { color: #f5f4ff; background: transparent; }"
-            "#guideHeading { font-size: 16px; font-weight: 700; }"
-            "#guideLine { color: #adb5cd; font-size: 13px; }"
+            "#guideHeading { font-size: 16pt; font-weight: 700; }"
+            "#guideLine { color: #adb5cd; font-size: 13pt; }"
             "QPushButton { background: rgba(255,255,255,16); color: #f5f4ff;"
             " border: 1px solid rgba(205,200,255,40); border-radius: 10px;"
             " padding: 6px 14px; }"
             "QPushButton:disabled { color: #6d7390; }"
         )
+        enforce_positive_fonts(self)
         self._show_step()
 
     def _show_step(self):
