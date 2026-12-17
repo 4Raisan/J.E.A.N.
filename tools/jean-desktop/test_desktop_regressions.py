@@ -1126,6 +1126,124 @@ class DesktopRegressionTests(unittest.TestCase):
             warnings,
         )
 
+    def test_26_wake_is_only_on_or_off_and_playback_does_not_block_capture(self):
+        from PyQt6.QtCore import QSettings
+
+        with tempfile.TemporaryDirectory(prefix="jean-wake-") as tmp:
+            ini_path = Path(tmp) / "desktop.ini"
+
+            def make_settings(*_args, **_kwargs):
+                return QSettings(str(ini_path), QSettings.Format.IniFormat)
+
+            with mock.patch.object(JEAN_DESKTOP, "QSettings", side_effect=make_settings):
+                overlay = JEAN_DESKTOP.Overlay()
+                try:
+                    overlay.wake_timer.stop()
+                    overlay.anim.stop()
+                    loud = mock.Mock()
+                    loud.wake_playback_peak.return_value = 0.9
+                    loud.microphone.return_value = "mic"
+                    overlay.playback_meter = loud
+                    overlay.wake_button.blockSignals(True)
+                    overlay.wake_button.setChecked(True)
+                    overlay.wake_button.setText("Wake: On")
+                    overlay.wake_button.blockSignals(False)
+
+                    overlay.speaking_proc = object()
+                    overlay.tick()
+                    self.assertEqual(overlay.wake_button.text(), "Wake: On")
+                    loud.wake_playback_peak.assert_called()
+
+                    overlay.speaking_proc = None
+                    overlay.tick()
+                    self.assertEqual(overlay.wake_button.text(), "Wake: On")
+
+                    overlay.wake_button.setChecked(False)
+                    overlay.tick()
+                    self.assertEqual(overlay.wake_button.text(), "Wake: Off")
+                    self.assertNotIn("Playback", overlay.wake_button.text())
+
+                    overlay.wake_button.blockSignals(True)
+                    overlay.wake_button.setChecked(True)
+                    overlay.wake_button.setText("Wake: On")
+                    overlay.wake_button.blockSignals(False)
+                    overlay.listening = False
+                    overlay.busy = False
+                    overlay.voice_turn = None
+                    overlay.approval = None
+                    overlay.task_proc = None
+                    overlay.speaking_proc = None
+
+                    class EmptyOut:
+                        def __enter__(self):
+                            return self
+
+                        def __exit__(self, *_args):
+                            return False
+
+                        def __iter__(self):
+                            return iter(())
+
+                    proc = mock.Mock()
+                    proc.stdout = EmptyOut()
+                    proc.wait.return_value = 0
+                    proc.poll.return_value = 0
+                    proc.returncode = 0
+                    real_popen = JEAN_DESKTOP.subprocess.Popen
+
+                    def popen(argv, *args, **kwargs):
+                        if list(argv[:1]) == ["capture"]:
+                            return proc
+                        return real_popen(argv, *args, **kwargs)
+
+                    with (
+                        mock.patch.object(
+                            JEAN_DESKTOP.voice_bench, "capture_command",
+                            return_value=(["capture"], tmp),
+                        ),
+                        mock.patch.object(JEAN_DESKTOP.subprocess, "Popen", side_effect=popen),
+                        mock.patch.object(JEAN_DESKTOP.threading, "Thread") as thread,
+                    ):
+                        overlay.toggle_listen()
+                        self.assertTrue(overlay.listening)
+                        thread.return_value.start.assert_called()
+                        turn = overlay.voice_turn
+                        overlay.voice_turn = None
+                        overlay.listening = False
+                        overlay.capture_proc = None
+                        if turn is not None:
+                            turn.directory.cleanup()
+
+                        captured = []
+                        overlay._start_capture = lambda **kwargs: captured.append(kwargs)
+                        overlay.voice_session = True
+                        overlay.voice_reply = None
+                        overlay._sync_wake_listener()
+                        self.assertEqual(captured, [{"conversational": True}])
+
+                    heard = mock.Mock()
+                    heard.readAllStandardOutput.return_value = b"WAKE\n"
+                    heard.readAllStandardError.return_value = b""
+                    overlay.wake_proc = heard
+                    overlay.wake_approval = None
+                    overlay.voice_session = False
+                    overlay.voice_turn = None
+                    overlay.busy = False
+                    overlay.task_proc = None
+                    overlay.approval = None
+                    overlay.speaking_proc = None
+                    overlay.listening = False
+                    with mock.patch.object(overlay, "_speak_async") as speak:
+                        overlay._wake_finished(heard, 0)
+                    self.assertTrue(overlay.voice_session)
+                    speak.assert_called()
+                    self.assertEqual(overlay.wake_button.text(), "Wake: On")
+                finally:
+                    overlay.voice_turn = None
+                    overlay.listening = False
+                    overlay.task_proc = None
+                    overlay.close()
+
 
 if __name__ == "__main__":
     unittest.main()

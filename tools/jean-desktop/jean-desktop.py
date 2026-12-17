@@ -905,9 +905,7 @@ class Overlay(QWidget):
         self.wake_terminate_only = False
         self.wake_approval = None
         self.approval_listener_failed = None
-        self.output_quiet_at = 0.0
         self.output_level = 0.0
-        self._last_wake_peak_at = 0.0
         self.hotkey_window = wintypes.HWND(int(self.winId()))
         self.hotkey_registered = ctypes.windll.user32.RegisterHotKey(
             self.hotkey_window, TALK_HOTKEY_ID, MOD_SHIFT | MOD_NOREPEAT, VK_CAPITAL
@@ -943,38 +941,22 @@ class Overlay(QWidget):
 
     def tick(self):
         speaking = self.speaking_proc is not None
-        wake_on = self.wake_button.isChecked()
-        blocked = False
         if speaking:
-            blocked = self._playback_blocks_wake()
-        elif wake_on:
-            now = time.monotonic()
-            if now - self._last_wake_peak_at >= 0.2:
-                self._last_wake_peak_at = now
-                blocked = self._playback_blocks_wake()
-            else:
-                blocked = now < self.output_quiet_at
+            self._sample_output_level()
         else:
             self.output_level = 0.0
         level = self.mic_level if self.listening else (self.output_level if speaking else 0.0)
         self.reactor.target = min(1.0, math.sqrt(level) * 1.8)
-        if wake_on:
-            label = "Wake: Playback paused" if blocked else "Wake: On"
-            if self.wake_button.text() != label:
-                self.wake_button.setText(label)
 
-    def _playback_blocks_wake(self):
-        if self.playback_meter is None:
+    def _sample_output_level(self):
+        meter = self.playback_meter
+        if meter is None:
             output = None
-        elif hasattr(self.playback_meter, "wake_playback_peak"):
-            output = self.playback_meter.wake_playback_peak()
+        elif hasattr(meter, "wake_playback_peak"):
+            output = meter.wake_playback_peak()
         else:
-            output = self.playback_meter.peak()
+            output = meter.peak()
         self.output_level = output or 0.0
-        now = time.monotonic()
-        if output is None or output > 0.0001:
-            self.output_quiet_at = now + 1.0
-        return now < self.output_quiet_at
 
     # ---------- controls ----------
 
@@ -1485,12 +1467,11 @@ class Overlay(QWidget):
         return (self.wake_button.isChecked() and self.voice_turn is None
                 and self.voice_reply is None
                 and not self.busy and self.task_proc is None
-                and self.approval is None and self.speaking_proc is None
-                and time.monotonic() >= self.output_quiet_at)
+                and self.approval is None and self.speaking_proc is None)
 
     def _can_listen_for_stop(self):
         return (self.wake_button.isChecked() and not self.listening
-                and self.speaking_proc is None and time.monotonic() >= self.output_quiet_at)
+                and self.speaking_proc is None)
 
     def _microphone(self, *, wake=False):
         if self.playback_meter is None:
@@ -1505,7 +1486,7 @@ class Overlay(QWidget):
         self._sync_wake_listener()
 
     def _sync_wake_listener(self):
-        if not self._can_listen_for_stop() or self._playback_blocks_wake():
+        if not self._can_listen_for_stop():
             self._stop_wake_listener()
             return
         terminate_only = not self._wake_idle()
@@ -1568,10 +1549,10 @@ class Overlay(QWidget):
         if not code and any(item in output for item in ("WAKE", "TERMINATE", "APPROVE", "DENY")):
             self.wake_error = None
         if approval is not None and ("APPROVE" in output or "DENY" in output):
-            if not code and not self._playback_blocks_wake() and self._can_listen_for_stop():
+            if not code and self._can_listen_for_stop():
                 self._answer_approval("task approved" if "APPROVE" in output else "deny task", approval)
         elif not code and "TERMINATE" in output:
-            if not self._playback_blocks_wake() and self._can_listen_for_stop():
+            if self._can_listen_for_stop():
                 self._terminate()
         elif approval is not None:
             if self.approval is approval:
@@ -1580,7 +1561,7 @@ class Overlay(QWidget):
         elif code or "WAKE" not in output:
             self.wake_button.setChecked(False)
             self._show_wake_error(error or proc.errorString())
-        elif not self._playback_blocks_wake() and self._wake_idle():
+        elif self._wake_idle():
             self.voice_session = True
             if not self.card.isVisible():
                 self.toggle_message()
