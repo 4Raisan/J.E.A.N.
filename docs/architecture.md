@@ -1,17 +1,80 @@
-# Architecture (shipped reality, Phase 6+)
+# Architecture
 
-- **Core**: Rust `jean` Cargo workspace (14 crates/apps/workers: `jean-cli`, `jean-tray`, `jean-elevated`, `jean-voice`, `jean-core`, `jean-store`, `jean-policy`, `jean-process`, `jean-protocol`, `jean-tools`, `jean-model`, `jean-acp`, `jean-mcp`, `jean-browser`, `jean-windows`) plus the PyQt6 desktop overlay (`tools/jean-desktop`).
-- **Supervision**: Windows Job Objects with `KILL_ON_JOB_CLOSE`, ConPTY, named-pipe cancellation with per-user SID DACL (`D:P(A;;FA;;;<SID>)`), allowlisted child environments, and crash reconciliation.
-- **Persistence & Cognitive Memory (SQLite WAL + FTS5, Schema v6)**:
-  - v1–v4: `tasks`, `tool_runs`, `events`, `tool_health`, `approvals`, `plans`, `plan_steps`, `delegations`, `worker_events`.
-  - v5: `tasks_fts`, `events_fts`, `saved_facts` + `saved_facts_fts` (strictly operator-authored), `preferences`, metadata-only `memory_changes`.
-  - v6: `memory_episodes` + `memory_episodes_fts` (redacted episodic observations), `memory_notes` + `memory_notes_fts` (self-updating semantic memory with `topic_key` contradiction superseding, salience reinforcement/decay, and archival), `dream_cycles` (offline deterministic + optional deep model-assisted consolidation logs), and `playbooks` + `playbooks_fts` + `playbook_runs` (typed versioned recipes for Known Tasks).
-  - All FTS5 triggers and `rebuild_history_index()` enforce `jean_redact` and 512-char bounds; all writers enforce the credential floor.
-- **Known vs. New Task Execution**:
-  - **Known Tasks** (`jean_core::playbooks`): matched by exact name, exact trigger, `{param}` trigger template, or high-confidence FTS5 recall over verified playbooks; re-resolved live and executed step-by-step through policy and verification.
-  - **New Tasks** (`jean_core::solver` + `jean_core::planner`): deterministic capability routing + optional model-assisted strategy selection across registered tools/plans (`plan_runner`), bounded UI Automation (`desktop_goal`), bounded workspace file tasks (`workspace_goal`), controlled browser (`jean-browser`), coding-agent delegation (`delegation`), or single-question clarification. Verified new task completions automatically capture reusable playbooks.
-- **Verification**: every act declares `Proven` / `NotProven` / `Unverifiable`; exit codes `0 / 1 / 2 / 3 / 4 / 5 / 130`.
-- **Policy**: tiers, `run_scope` grants, explicit approval for `workspace_goal_access` and `desktop_goal_observation`, JSONL audit trail; model output has no path to grant permission.
-- **Integrations**: ACP (`opencode`) + `codex-cli`, bidirectional MCP stdio, isolated Chrome/Edge CDP (loopback, empty profile, origin revalidation after actions), Windows UIA (locator-first, relative depth from search root, masked-length-only password readback) + `SendInput` fallback, OCR sidecar.
-- **Workers & UI**: `jean-voice` (Fixture / Windows SAPI / optional `sherpa` feature with clean per-turn recovery), `jean-tray` (Win32 message loop + embedded RGBA icon + readable status console), and `tools/jean-desktop` (audio-reactive orb, continuous wake/conversation voice loop, non-blocking memory/dream/trash background threads, Core Audio endpoint selectors). `jean-elevated` remains a refusal stub.
-- **Budget**: target <50 MB idle core; voice, overlay, browser, and coding-agent workers run as separate processes.
+[Home](../README.md) · [Release history](../RELEASES.md) · [Security](security.md)
+
+The desktop and command line share a Rust execution core. The desktop also handles some requests directly, including clock queries and audio controls. This diagram follows the path for a task that needs tools.
+
+![A request passes through routing, permissions, execution, verification and reporting. Memory can inform a future request.](jean-architecture-status.svg)
+
+## Trace a request
+
+1. **Receive.** The [PyQt6 overlay](../tools/jean-desktop/jean-desktop.py) accepts text or a transcript. Smart mode routes questions and actions. The [desktop bridge](../apps/jean-cli/src/desktop_request.rs) exchanges progress, approval and cancellation messages over standard input and output.
+2. **Choose a route.** [Playbooks](../crates/jean-core/src/playbooks.rs) match previously taught or learned steps. The [solver](../crates/jean-core/src/solver.rs) can propose a route for a new request. [Admission checks](../crates/jean-core/src/admit.rs) distinguish a concrete action from a task that needs planning.
+3. **Check permission.** [Policy](../crates/jean-policy/) evaluates the proposed operation. A saved procedure, model response or retrieved memory cannot grant permission. Some observations require explicit consent even in YOLO mode.
+4. **Execute.** The chosen adapter runs the operation. Windows processes use Job Objects and bounded output capture. Browser sessions use a separate profile. Coding workers can produce changes in an isolated worktree for review.
+5. **Verify and report.** The supervisor checks available evidence. A result can be proven, unproven or unverifiable. A concrete sequence stops on an unsuccessful step so earlier success cannot hide a later failure.
+
+For example, launching an editor can satisfy “Open the editor.” A request to change text inside that editor needs a second check. A visible window alone cannot prove the edit.
+
+## What persists
+
+The default database is `%LOCALAPPDATA%\JEAN\jean.db`. SQLite uses WAL for storage and FTS5 for search. The [migration list](../crates/jean-store/src/migrations.rs) defines the schema.
+
+| Schema | Data added |
+| --- | --- |
+| 1–4 | Tasks, tool runs, events, health, approvals, plans, delegations and worker events |
+| 5 | Search indexes, saved facts, preferences and memory changes |
+| 6 | Episodes, notes, dream cycles, versioned playbooks and run history |
+| 7 | Reminders and their due times |
+| 8 | Knowledge skills and links between memory records |
+
+Schema support describes what the store can open. The CLI and desktop expose a subset of these tables.
+
+The [dream engine](../crates/jean-core/src/dream.rs) reviews episodes and settled tasks, updates notes and can turn repeated verified patterns into playbooks. The overlay checks every ten minutes for at least three pending turns and an idle session. Offline consolidation runs locally. An explicit deep cycle uses the configured model and can send selected context off the machine.
+
+## Source map
+
+The [workspace manifest](../Cargo.toml) defines 15 Rust packages. The Python overlay runs separately.
+
+| Component | Responsibility |
+| --- | --- |
+| [jean-cli](../apps/jean-cli/) | Command parsing, desktop requests, workspace and desktop goals |
+| [jean-tray](../apps/jean-tray/) · [jean-elevated](../apps/jean-elevated/) | Windows tray and a refusal stub for unsupported runtime elevation |
+| [jean-voice](../workers/voice/) · [Desktop overlay](../tools/jean-desktop/) | Speech worker, input capture, wake controls and spoken replies |
+| [jean-core](../crates/jean-core/) | Routing, planning, execution, verification and memory consolidation |
+| [jean-protocol](../crates/jean-protocol/) · [jean-policy](../crates/jean-policy/) | Shared data types, configuration, permissions and audit records |
+| [jean-store](../crates/jean-store/) | SQLite migrations, history and memory search |
+| [jean-process](../crates/jean-process/) · [jean-tools](../crates/jean-tools/) | Process supervision, cancellation, app discovery and local probes |
+| [jean-windows](../crates/jean-windows/) · [jean-browser](../crates/jean-browser/) | Windows UI Automation and browser control through the DevTools protocol |
+| [jean-model](../crates/jean-model/) | Ollama and OpenAI-compatible model clients |
+| [jean-acp](../crates/jean-acp/) · [jean-mcp](../crates/jean-mcp/) | Coding agent connections and MCP tools over stdio |
+
+## Try the memory loop
+
+Use a fresh PowerShell window after [building the CLI](../README.md#build-from-source). The temporary data directory keeps this example separate from your normal JEAN memory. Close the shell to stop using the example directory.
+
+```powershell
+$env:JEAN_DATA_DIR = Join-Path $env:TEMP ("jean-demo-" + [guid]::NewGuid())
+$jean = ".\target\debug\jean.exe"
+& $jean memory add "My project uses Rust"
+& $jean memory recall "Rust" --spoken
+& $jean memory observe "My editor is VS Code"
+& $jean memory observe "Actually, my editor is Cursor"
+& $jean memory notes --all
+& $jean memory dream
+& $jean memory dream-log
+& $jean playbook list
+```
+
+Check whether the newer editor preference superseded the previous note. A dream cycle may produce no new notes or playbooks when there is little activity.
+
+## Inspect a task
+
+```powershell
+& $jean tasks
+& $jean history search "git"
+& $jean playbook --help
+& $jean plan "Check git status"
+```
+
+Planning requires a configured provider. Review a proposed plan and its permissions before running a task. See [decision model selection](decision-model.md) and the [desktop learning design](desktop-learning-plan.md) for more detail.

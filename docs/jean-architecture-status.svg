@@ -1,16 +1,54 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="1180" height="806" viewBox="0 0 1180 806" role="img" aria-labelledby="title desc">
-<title id="title">JEAN architecture by phase</title><desc id="desc">Solid outlines show implemented components. Dashed outlines show future work and pending validation.</desc>
-<style>text{font:16px 'Segoe UI',sans-serif;fill:#d4e1ee}.head,.phase{font-weight:700;fill:#fff}.title{font-size:34px;font-weight:700;fill:#fff}.built{fill:#132d3c;stroke:#55d6b5;stroke-width:3}.future{fill:none;stroke:#e7b975;stroke-width:2;stroke-dasharray:8 6}</style>
-<rect width="1180" height="806" rx="18" fill="#0c1825"/>
-<text x="40" y="56" class="title">JEAN architecture by phase</text>
-<text x="41" y="87">Local Windows workspace · 11 November 2026</text>
-<path d="M106 120h27" class="built"/><text x="142" y="126">Implemented</text><path d="M701 120h27" class="future"/><text x="737" y="126">Planned or pending validation</text>
-<path d="M96 179v534" stroke="#55d6b5" stroke-width="3"/>
-<g transform="translate(0 146)"><text x="41" y="33" class="phase">0–1</text><rect x="106" width="563" height="70" rx="12" class="built"/><text x="126" y="27" class="head">Runtime &amp; local tools</text><text x="126" y="51">Rust supervisor, policy, SQLite audit and task state</text><path d="M669 35h32" class="future"/><rect x="701" width="436" height="70" rx="12" class="future"/><text x="719" y="40">Release restart and resource checks</text></g>
-<g transform="translate(0 235)"><text x="41" y="33" class="phase">2</text><rect x="106" width="563" height="70" rx="12" class="built"/><text x="126" y="27" class="head">Model planning</text><text x="126" y="51">Validated plans, bounded steps and independent checks</text><path d="M669 35h32" class="future"/><rect x="701" width="436" height="70" rx="12" class="future"/><text x="719" y="40">Live provider coverage</text></g>
-<g transform="translate(0 324)"><text x="41" y="33" class="phase">3</text><rect x="106" width="563" height="70" rx="12" class="built"/><text x="126" y="27" class="head">Agent &amp; browser coordination</text><text x="126" y="51">ACP handoff, exact OpenCode model confirmation, CDP</text><path d="M669 35h32" class="future"/><rect x="701" width="436" height="70" rx="12" class="future"/><text x="719" y="40">Reviewed diff apply/discard and live recovery</text></g>
-<g transform="translate(0 413)"><text x="41" y="33" class="phase">4</text><rect x="106" width="563" height="70" rx="12" class="built"/><text x="126" y="27" class="head">Windows control</text><text x="126" y="51">UI Automation, target re-resolution and readback</text><path d="M669 35h32" class="future"/><rect x="701" width="436" height="70" rx="12" class="future"/><text x="719" y="40">Broader app coverage and OCR validation</text></g>
-<g transform="translate(0 502)"><text x="41" y="33" class="phase">5</text><rect x="106" width="563" height="70" rx="12" class="built"/><text x="126" y="27" class="head">Voice &amp; memory</text><text x="126" y="51">Search and explicit memory; standalone speech experiments</text><path d="M669 35h32" class="future"/><rect x="701" width="436" height="70" rx="12" class="future"/><text x="719" y="40">Integrated desktop voice and live audio validation</text></g>
-<g transform="translate(0 591)"><text x="41" y="33" class="phase">5.5</text><rect x="106" width="563" height="70" rx="12" class="built"/><text x="126" y="27" class="head">Owner workflow</text><text x="126" y="51">Goal, resume, profiles, feedback and task evidence</text><path d="M669 35h32" class="future"/><rect x="701" width="436" height="70" rx="12" class="future"/><text x="719" y="40">Broader preference learning and live recovery</text></g>
-<g transform="translate(0 680)"><text x="41" y="33" class="phase">6</text><rect x="106" width="563" height="70" rx="12" class="built"/><text x="126" y="27" class="head">Desktop &amp; packaging</text><text x="126" y="51">Desktop overlay launcher, tray Quit and installer candidate</text><path d="M669 35h32" class="future"/><rect x="701" width="436" height="70" rx="12" class="future"/><text x="719" y="40">Clean Windows install/uninstall and release gates</text></g>
+<svg xmlns="http://www.w3.org/2000/svg" width="1140" height="744" viewBox="0 0 1140 744" role="img" aria-labelledby="title desc">
+<title id="title">How J.E.A.N. handles a task</title>
+<desc id="desc">A desktop or CLI request enters the Rust core. A saved playbook or a new strategy proposes operations. Policy checks precede execution. Tool results are verified and recorded. Local memory supplies context for later requests.</desc>
+<defs>
+ <radialGradient id="halo"><stop stop-color="#087b96" stop-opacity=".6"/><stop offset="1" stop-color="#07111f" stop-opacity="0"/></radialGradient>
+ <linearGradient id="line"><stop stop-color="#50eee6"/><stop offset="1" stop-color="#9990ff"/></linearGradient>
+ <pattern id="dots" width="24" height="24" patternUnits="userSpaceOnUse"><circle cx="4" cy="4" r="1" fill="#a5d1ff" opacity=".15"/></pattern>
+</defs>
+<rect width="1140" height="744" rx="22" fill="#081221"/>
+<rect width="1140" height="744" rx="22" fill="url(#dots)"/>
+<g font-family="Segoe UI, Arial, sans-serif">
+<text x="43" y="58" font-size="36" font-weight="700" fill="#f6faff" letter-spacing="0">How a task runs</text>
+<text x="44" y="94" font-size="21" font-weight="400" fill="#d2dfed" letter-spacing="0">Follow a request from the desktop to a recorded outcome.</text>
+<text x="885" y="56" font-size="16" font-weight="600" fill="#5af0df" letter-spacing="2">SYSTEM  /  01</text>
+<rect x="44" y="130" width="300" height="151" rx="14" fill="#101f33" stroke="#5af0df" stroke-opacity=".56" stroke-width="1.5"/>
+<text x="66" y="168" font-size="23" font-weight="650" fill="#5af0df" letter-spacing="0">01   Request</text>
+<text x="66" y="205" font-size="19" font-weight="400" fill="#d2dfed" letter-spacing="0">Voice or text in PyQt6</text>
+<text x="66" y="233" font-size="19" font-weight="400" fill="#d2dfed" letter-spacing="0">CLI commands in Rust</text>
+<rect x="420" y="130" width="300" height="151" rx="14" fill="#101f33" stroke="#5af0df" stroke-opacity=".56" stroke-width="1.5"/>
+<text x="442" y="168" font-size="23" font-weight="650" fill="#5af0df" letter-spacing="0">02   Choose a route</text>
+<text x="442" y="205" font-size="19" font-weight="400" fill="#d2dfed" letter-spacing="0">Match a saved playbook</text>
+<text x="442" y="233" font-size="19" font-weight="400" fill="#d2dfed" letter-spacing="0">or plan a new task.</text>
+<rect x="796" y="130" width="300" height="151" rx="14" fill="#101f33" stroke="#5af0df" stroke-opacity=".56" stroke-width="1.5"/>
+<text x="818" y="168" font-size="23" font-weight="650" fill="#5af0df" letter-spacing="0">03   Check permission</text>
+<text x="818" y="205" font-size="19" font-weight="400" fill="#d2dfed" letter-spacing="0">Evaluate the operation.</text>
+<text x="818" y="233" font-size="19" font-weight="400" fill="#d2dfed" letter-spacing="0">Ask, allow or deny.</text>
+<g transform="translate(354 205) rotate(0)" fill="#86a7bf"><path d="M0 -1h46v-5l10 6-10 6V1H0Z"/></g>
+<g transform="translate(730 205) rotate(0)" fill="#86a7bf"><path d="M0 -1h46v-5l10 6-10 6V1H0Z"/></g>
+<g transform="translate(946 289) rotate(90)" fill="#86a7bf"><path d="M0 -1h34v-5l10 6-10 6V1H0Z"/></g>
+<rect x="796" y="341" width="300" height="151" rx="14" fill="#101f33" stroke="#b8abff" stroke-opacity=".56" stroke-width="1.5"/>
+<text x="818" y="379" font-size="23" font-weight="650" fill="#b8abff" letter-spacing="0">04   Run tools</text>
+<text x="818" y="416" font-size="19" font-weight="400" fill="#d2dfed" letter-spacing="0">Files and processes</text>
+<text x="818" y="444" font-size="19" font-weight="400" fill="#d2dfed" letter-spacing="0">Windows UI, browser, ACP</text>
+<rect x="420" y="341" width="300" height="151" rx="14" fill="#101f33" stroke="#b8abff" stroke-opacity=".56" stroke-width="1.5"/>
+<text x="442" y="379" font-size="23" font-weight="650" fill="#b8abff" letter-spacing="0">05   Verify</text>
+<text x="442" y="416" font-size="19" font-weight="400" fill="#d2dfed" letter-spacing="0">Check the result against</text>
+<text x="442" y="444" font-size="19" font-weight="400" fill="#d2dfed" letter-spacing="0">the requested outcome.</text>
+<rect x="44" y="341" width="300" height="151" rx="14" fill="#101f33" stroke="#b8abff" stroke-opacity=".56" stroke-width="1.5"/>
+<text x="66" y="379" font-size="23" font-weight="650" fill="#b8abff" letter-spacing="0">06   Report</text>
+<text x="66" y="416" font-size="19" font-weight="400" fill="#d2dfed" letter-spacing="0">Show the result and flag</text>
+<text x="66" y="444" font-size="19" font-weight="400" fill="#d2dfed" letter-spacing="0">any missing evidence.</text>
+<g transform="translate(786 416) rotate(180)" fill="#86a7bf"><path d="M0 -1h46v-5l10 6-10 6V1H0Z"/></g>
+<g transform="translate(410 416) rotate(180)" fill="#86a7bf"><path d="M0 -1h46v-5l10 6-10 6V1H0Z"/></g>
+<g transform="translate(194 500) rotate(90)" fill="#86a7bf"><path d="M0 -1h34v-5l10 6-10 6V1H0Z"/></g>
+<rect x="44" y="552" width="1052" height="148" rx="14" fill="#0d2532" stroke="#25636e"/>
+<text x="66" y="593" font-size="24" font-weight="650" fill="#5af0df" letter-spacing="0">Local memory</text>
+<text x="66" y="630" font-size="19" font-weight="400" fill="#d2dfed" letter-spacing="0">SQLite + FTS5</text>
+<text x="66" y="660" font-size="19" font-weight="400" fill="#d2dfed" letter-spacing="0">Schema 8</text>
+<path d="M309 577v97" stroke="#366070"/>
+<text x="340" y="595" font-size="23" font-weight="600" fill="#f6faff" letter-spacing="0">Tasks and episodes → dream cycles → notes and playbooks</text>
+<text x="340" y="633" font-size="20" font-weight="400" fill="#d2dfed" letter-spacing="0">Later requests can reuse this context. Each operation still goes</text>
+<text x="340" y="662" font-size="20" font-weight="400" fill="#d2dfed" letter-spacing="0">through the permission checks.</text>
+</g>
 </svg>
