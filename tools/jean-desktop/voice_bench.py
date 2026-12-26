@@ -5,11 +5,9 @@ against operator-supplied reference transcripts:
 
   * ``project2-hybrid``: project 2's streaming Zipformer
     partials plus the offline Parakeet final, run through ``dictate.py --wav``
-    under the same pinned ``uv run --offline`` environment as Run Dictation.cmd.
+    under the pinned ``uv run`` environment.
   * ``project9-whisper`` (desktop default): project 9's faster-whisper ``base.en`` English-only
-    path, run through ``speech.py --wav`` under ``uv run --offline`` (the
-    upstream Run Speech.cmd omits ``--offline``; this harness never lets a
-    benchmark reach the network).
+    path, run through ``speech.py --wav`` under ``uv run``.
 
 Scoring is strict and deterministic: exact token normalization (lowercase,
 Unicode letters/numbers kept, everything else a space, whitespace collapsed),
@@ -43,10 +41,10 @@ SCORING_FIXTURE = HERE / "bench" / "fixtures" / "scoring.json"
 
 BACKENDS = ("project2-hybrid", "project9-whisper")
 DEFAULT_BACKEND = "project9-whisper"
-UV_ARGS_2 = ["run", "--offline", "--python", "3.12", "--no-project",
+UV_ARGS_2 = ["run", "--python", "3.12", "--no-project",
              "--with", "sherpa-onnx==2.0.1", "--with", "sounddevice==0.5.6",
              "--with", "numpy==2.5.4"]
-UV_ARGS_9 = ["run", "--offline", "--python", "3.12", "--no-project",
+UV_ARGS_9 = ["run", "--python", "3.12", "--no-project",
              "--with", "faster-whisper==1.2.1", "--with", "scipy",
              "--with", "sounddevice"]
 EXPECTED_WAV = (1, 2, 16000)  # channels, sample width, rate — dictate.py's contract
@@ -210,8 +208,7 @@ def _uv():
     exe = shutil.which("uv")
     if not exe:
         raise RuntimeError("uv is not on PATH; both backends run through the "
-                           "same pinned 'uv run --offline' environments as the "
-                           "project launchers")
+                           "pinned 'uv run' environments")
     return exe
 
 
@@ -227,16 +224,17 @@ def decode_command(backend, wav_path):
     raise ValueError(f"unknown backend: {backend}")
 
 
-UV_CAPTURE_ARGS = ["run", "--offline", "--python", "3.12", "--no-project",
+UV_CAPTURE_ARGS = ["run", "--python", "3.12", "--no-project",
                    "--with", "sounddevice==0.5.6", "--with", "numpy==2.5.4"]
 
 
+def capture_launcher():
+    return [_uv(), *UV_CAPTURE_ARGS, "python", "-B", str(HERE / "voice_capture.py")]
+
+
 def capture_command(wav_path, stop_file, max_seconds=20.0, microphone=None):
-    """Argv for voice_capture.py under the pinned offline uv environment —
-    the same dependency pins as project 2's Run Dictation.cmd minus the ASR
-    models, which capture does not need."""
-    return ([_uv(), *UV_CAPTURE_ARGS, "python", "-B",
-             str(HERE / "voice_capture.py"),
+    """Argv for voice_capture.py under the pinned uv environment."""
+    return ([*capture_launcher(),
              "--out", str(Path(wav_path).resolve()),
              "--max", str(max_seconds),
              "--stop-file", str(Path(stop_file).resolve()),

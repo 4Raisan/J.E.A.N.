@@ -75,6 +75,7 @@ class PlaybackMeter:
         self.enumerator = POINTER()
         self.meters = None
         self.default_meter = None
+        self.default_capture_meter = None
         self.complete = False
         self.refresh_at = 0.0
         self.initialized = False
@@ -127,6 +128,9 @@ class PlaybackMeter:
             if getattr(self, "default_meter", None):
                 release(self.default_meter)
                 self.default_meter = None
+            if getattr(self, "default_capture_meter", None):
+                release(self.default_capture_meter)
+                self.default_capture_meter = None
             self.meters = meters if enumerated else None
             self.complete = enumerated and complete
             if enumerated:
@@ -143,6 +147,19 @@ class PlaybackMeter:
                             self.default_meter = default_meter
                 finally:
                     release(default_device)
+                cap_device = POINTER()
+                cap_meter = POINTER()
+                try:
+                    get_default = method(self.enumerator, 4, HRESULT, ctypes.c_int,
+                                         ctypes.c_int, ctypes.POINTER(POINTER))
+                    if get_default(self.enumerator, 1, 1, ctypes.byref(cap_device)) >= 0:
+                        activate = method(cap_device, 3, HRESULT, POINTER, ctypes.c_ulong,
+                                          POINTER, ctypes.POINTER(POINTER))
+                        if activate(cap_device, ctypes.byref(IID_METER), 1, None,
+                                    ctypes.byref(cap_meter)) >= 0:
+                            self.default_capture_meter = cap_meter
+                finally:
+                    release(cap_device)
             else:
                 for meter in meters:
                     release(meter)
@@ -187,6 +204,22 @@ class PlaybackMeter:
         value = ctypes.c_float()
         read = method(default_meter, 3, HRESULT, ctypes.POINTER(ctypes.c_float))
         if read(default_meter, ctypes.byref(value)) < 0:
+            self.refresh_at = 0.0
+            return None
+        return min(1.0, max(0.0, value.value))
+
+    def capture_peak(self):
+        """Current default capture endpoint peak level [0.0, 1.0] without opening a stream."""
+        now = time.monotonic()
+        if now >= getattr(self, "refresh_at", 0.0) or getattr(self, "default_capture_meter", None) is None:
+            self._refresh()
+            self.refresh_at = now + 3
+        cap_meter = getattr(self, "default_capture_meter", None)
+        if not cap_meter:
+            return None
+        value = ctypes.c_float()
+        read = method(cap_meter, 3, HRESULT, ctypes.POINTER(ctypes.c_float))
+        if read(cap_meter, ctypes.byref(value)) < 0:
             self.refresh_at = 0.0
             return None
         return min(1.0, max(0.0, value.value))
@@ -356,6 +389,9 @@ class PlaybackMeter:
         if getattr(self, "default_meter", None):
             release(self.default_meter)
             self.default_meter = None
+        if getattr(self, "default_capture_meter", None):
+            release(self.default_capture_meter)
+            self.default_capture_meter = None
         release(self.enumerator)
         self.meters = None
         self.enumerator = POINTER()

@@ -7,7 +7,7 @@ backends accept (dictate.py --wav / speech.py --wav).
 
 Run under the same pinned environment as project 2's dictation:
 
-    uv run --offline --python 3.12 --no-project --with sounddevice==0.5.6
+    uv run --python 3.12 --no-project --with sounddevice==0.5.6
         --with numpy==2.5.4 python voice_capture.py --out clip.wav
         --max 20 --stop-file stop.marker
 
@@ -25,6 +25,7 @@ silence). It never transcribes and never touches the network.
 """
 import argparse
 import base64
+import json
 import sys
 import time
 import wave
@@ -162,4 +163,14 @@ def main(argv=None):
 
 
 if __name__ == "__main__":
+    if sys.argv[1:] == ["--standby"]:
+        # Load the audio runtime while the separate wake recognizer is listening.
+        # No input stream is opened until the overlay sends a capture request.
+        import numpy
+        import sounddevice
+        print("STANDBY", flush=True)
+        request = sys.stdin.buffer.readline()
+        if not request:
+            sys.exit(0)
+        sys.exit(main(json.loads(request)))
     sys.exit(main())
