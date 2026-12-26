@@ -38,7 +38,9 @@ impl Disposable {
     }
 
     pub(super) fn cleanup(&mut self) -> io::Result<()> {
-        self.finish(21)
+        // Under parallel Chromium teardown on Windows, antivirus/kernel handle
+        // rundown can hold LOCK files briefly beyond 4 seconds before releasing.
+        self.finish(120)
     }
 
     fn finish(&mut self, attempts: usize) -> io::Result<()> {
@@ -87,7 +89,7 @@ fn remove(dir: &Path, attempts: usize) -> io::Result<()> {
         match fs::remove_dir_all(&profile) {
             Ok(()) => return Ok(()),
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
-            Err(e) if attempt < attempts && matches!(e.raw_os_error(), Some(32 | 33 | 145)) => {
+            Err(e) if attempt < attempts && matches!(e.raw_os_error(), Some(5 | 32 | 33 | 145)) => {
                 std::thread::sleep(Duration::from_millis(100));
             }
             Err(e) => return Err(e),

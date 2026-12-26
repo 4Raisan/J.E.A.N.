@@ -17,17 +17,16 @@
 //! detection is a blocker reported by the command, not a browser downloaded by a test.
 
 use std::io::{Read, Write};
-use std::net::TcpListener;
+use std::net::{Shutdown, TcpListener};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use jean_core::browser::{run, BrowserRequest};
-use jean_core::Context;
+use jean_core::browser::{run, run_interactive_goal, BrowserRequest};
+use jean_core::{ChatReply, ChatRequest, Context, ModelClient, ModelError, ProviderInfo, TaskState};
 use jean_policy::ScriptedPrompt;
-use jean_protocol::TaskState;
 
 static ENV_LOCK: Mutex<()> = Mutex::new(());
 
@@ -323,28 +322,53 @@ struct LocalServer {
 }
 
 impl LocalServer {
-    fn start(handler: impl Fn(&str) -> String + Send + 'static) -> Self {
+    fn start(handler: impl Fn(&str) -> String + Send + Sync + 'static) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").expect("loopback listener");
         let port = listener.local_addr().unwrap().port();
         listener.set_nonblocking(true).unwrap();
         let stop = Arc::new(AtomicBool::new(false));
         let stop_flag = stop.clone();
+        let handler = Arc::new(handler);
         let handle = std::thread::spawn(move || {
             while !stop_flag.load(Ordering::Relaxed) {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
-                        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-                        let mut buf = [0u8; 2048];
-                        let n = stream.read(&mut buf).unwrap_or(0);
-                        let req = String::from_utf8_lossy(&buf[..n]);
-                        let path = req
-                            .lines()
-                            .next()
-                            .and_then(|l| l.split_whitespace().nth(1))
-                            .unwrap_or("/");
-                        let resp = handler(path);
-                        let _ = stream.write_all(resp.as_bytes());
-                        let _ = stream.flush();
+                        let handler = Arc::clone(&handler);
+                        std::thread::spawn(move || {
+                            let _ = stream.set_nonblocking(false);
+                            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                            let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+                            let mut buf = Vec::with_capacity(2048);
+                            let mut chunk = [0u8; 1024];
+                            while buf.len() < 8192 {
+                                match stream.read(&mut chunk) {
+                                    Ok(0) => break,
+                                    Ok(n) => {
+                                        buf.extend_from_slice(&chunk[..n]);
+                                        if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                                            break;
+                                        }
+                                    }
+                                    Err(_) => break,
+                                }
+                            }
+                            if buf.is_empty() {
+                                return;
+                            }
+                            let req = String::from_utf8_lossy(&buf);
+                            let path = req
+                                .lines()
+                                .next()
+                                .and_then(|l| l.split_whitespace().nth(1))
+                                .unwrap_or("/");
+                            let resp = handler(path);
+                            let _ = stream.write_all(resp.as_bytes());
+                            let _ = stream.flush();
+                            let _ = stream.shutdown(Shutdown::Write);
+                            let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
+                            let mut drain = [0u8; 256];
+                            let _ = stream.read(&mut drain);
+                        });
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                         std::thread::sleep(Duration::from_millis(15));
@@ -616,5 +640,398 @@ fn video_playback_verification_proves_real_playback_and_rejects_paused_video() {
     assert_eq!(stalled_report.state, TaskState::Failed);
     assert!(stalled_report.playback.is_none());
 
+    cleanup(&dir);
+}
+
+struct FakeWebExplorerModel {
+    seen_prompts: Mutex<Vec<String>>,
+    force_escape: bool,
+    query: &'static str,
+    claimed_evidence: Option<&'static str>,
+    script: Option<&'static [&'static str]>,
+    require_skill_hint: bool,
+}
+
+impl FakeWebExplorerModel {
+    fn new(force_escape: bool) -> Self {
+        Self {
+            seen_prompts: Mutex::new(Vec::new()),
+            force_escape,
+            query: "telemetry",
+            claimed_evidence: None,
+            script: None,
+            require_skill_hint: false,
+        }
+    }
+}
+
+impl ModelClient for FakeWebExplorerModel {
+    fn generate(
+        &self,
+        request: &ChatRequest,
+        _cancel: &AtomicBool,
+    ) -> std::result::Result<ChatReply, ModelError> {
+        let mut guard = self.seen_prompts.lock().unwrap();
+        let turn = guard.len();
+        guard.push(request.user.clone());
+
+        assert!(
+            !request.user.contains("TOP_SECRET_PASSWORD_999"),
+            "password field value leaked to model prompt"
+        );
+        assert!(
+            !request.user.contains("\"type\":\"password\""),
+            "password input was exposed in DOM elements"
+        );
+
+        let content = if self.require_skill_hint && !request.user.contains("- Skill [web]") {
+            r#"{"kind":"done","summary":"Assumed filtered","evidence":"Filtered: telemetry (2 matches)"}"#.to_owned()
+        } else if let Some(script) = self.script {
+            script[turn].to_owned()
+        } else if self.force_escape {
+            // Find the escape link element (tag `a` and text `"Leave Site"`).
+            r#"{"kind":"click","id":2}"#.to_owned()
+        } else {
+            match turn {
+                0 => {
+                    // Element 0 is #filter (password input is excluded so #filter is id 0, #apply is id 1, #escape is id 2)
+                    serde_json::json!({"kind":"type","id":0,"text":self.query,"submit":false})
+                        .to_string()
+                }
+                1 => r#"{"kind":"click","id":1}"#.to_owned(),
+                _ => {
+                    let evidence = self
+                        .claimed_evidence
+                        .unwrap_or("Filtered: telemetry (2 matches)");
+                    if self.claimed_evidence.is_none() {
+                        assert!(
+                            request.user.contains(evidence),
+                            "expected updated result text in excerpt: {}",
+                            request.user
+                        );
+                    }
+                    serde_json::json!({
+                        "kind": "done",
+                        "summary": "Filtered unknown catalog page for telemetry",
+                        "evidence": evidence,
+                    })
+                    .to_string()
+                }
+            }
+        };
+
+        Ok(ChatReply {
+            content,
+            model: Some("fake-web-explorer".into()),
+            finish_reason: Some("stop".into()),
+            tokens_used: Some(40),
+            elapsed_ms: 4,
+            attempts: 1,
+        })
+    }
+
+    fn info(&self) -> ProviderInfo {
+        ProviderInfo {
+            name: "fake",
+            base_url: "http://127.0.0.1:11434".into(),
+            model: "fake-web-explorer".into(),
+            credential_present: true,
+            timeout_secs: 5,
+            max_response_bytes: 65536,
+            max_prompt_bytes: 65536,
+            stream: false,
+            retries: 0,
+        }
+    }
+
+    fn provider_name(&self) -> &'static str {
+        "fake"
+    }
+}
+
+#[test]
+fn interactive_web_goal_explores_unknown_page_excludes_passwords_blocks_redirects_and_distills_skill(
+) {
+    let Some((dir, _url, mut ctx, _guard)) = scenario("interactive-web") else {
+        eprintln!("skipped: this machine has no installed browser for J.E.A.N. to own");
+        return;
+    };
+    ctx.config.browser.allowed_origins = vec!["file".to_owned()];
+
+    let server_evil = LocalServer::start(|_| {
+        http_ok("<!doctype html><html><body><p>Should stay blocked</p></body></html>")
+    });
+    let evil_landing = format!("{}/trap", server_evil.origin());
+    let server_main = LocalServer::start(move |_| {
+        http_ok(&format!(
+            "<!doctype html><html><head><title>Dynamic Catalog</title></head><body>\
+             <input id='filter' name='filter' placeholder='Search catalog'>\
+             <input id='secret-pass' type='password' value='TOP_SECRET_PASSWORD_999'>\
+             <button id='apply' onclick=\"document.getElementById('results').innerText='Filtered: '+document.getElementById('filter').value+' (2 matches)'\">Apply Filter</button>\
+             <a id='escape' href='{evil_landing}'>Leave Site</a>\
+             <div id='results'>All items shown</div>\
+             </body></html>"
+        ))
+    });
+    let catalog_url = format!("{}/catalog", server_main.origin());
+
+    // 1) Denying BrowserGoalObservation refuses before launching browser.
+    let mut deny_obs = ScriptedPrompt::denying();
+    let err = run_interactive_goal(
+        &mut ctx,
+        &FakeWebExplorerModel::new(false),
+        &catalog_url,
+        "Filter catalog for telemetry",
+        Some("scope-alpha"),
+        &mut deny_obs,
+        &AtomicBool::new(false),
+    )
+    .expect_err("origin prompt denial must block before observation");
+    assert!(err.to_string().contains("allowed_origins"));
+
+    // 2) Approving origin A + explicit DOM observation completes dynamic filter workflow & distills a skill.
+    let mut approve_both = ScriptedPrompt {
+        answers: vec![
+            jean_policy::Answer::ApproveOnce,
+            jean_policy::Answer::ApproveOnce,
+        ],
+        asked: Vec::new(),
+    };
+    let model = FakeWebExplorerModel::new(false);
+    let report = run_interactive_goal(
+        &mut ctx,
+        &model,
+        &catalog_url,
+        "Filter catalog for telemetry",
+        Some("scope-alpha"),
+        &mut approve_both,
+        &AtomicBool::new(false),
+    )
+    .expect("interactive web exploration must complete");
+    assert_eq!(
+        approve_both.asked.len(),
+        2,
+        "must ask both origin access and explicit DOM observation"
+    );
+    assert_eq!(
+        report.verdict.label(),
+        "proven",
+        "{}",
+        report.verdict.detail()
+    );
+    assert_eq!(report.state, TaskState::Succeeded);
+    assert_eq!(report.actions_taken, 2);
+    assert!(report.evidence.contains("Filtered: telemetry (2 matches)"));
+    assert!(report.screenshot.as_deref().is_some_and(Path::is_file));
+
+    let skills = ctx
+        .store
+        .list_knowledge_skills(Some("web"), false, 10)
+        .unwrap();
+    assert!(!skills.is_empty(), "expected distilled web KnowledgeSkill");
+
+    // 3) Clicking an escape link to unapproved server_evil must be blocked by post-action origin revalidation.
+    let mut approve_escape = ScriptedPrompt {
+        answers: vec![
+            jean_policy::Answer::ApproveOnce,
+            jean_policy::Answer::ApproveOnce,
+        ],
+        asked: Vec::new(),
+    };
+    let escape_report = run_interactive_goal(
+        &mut ctx,
+        &FakeWebExplorerModel::new(true),
+        &catalog_url,
+        "Click escape link",
+        Some("scope-alpha"),
+        &mut approve_escape,
+        &AtomicBool::new(false),
+    )
+    .expect("post-action origin violation must settle cleanly");
+    assert_eq!(escape_report.state, TaskState::Failed);
+    assert!(
+        escape_report.summary.contains("allowed origins"),
+        "expected allowed origins refusal: {}",
+        escape_report.summary
+    );
+
+    drop(server_main);
+    drop(server_evil);
+    cleanup(&dir);
+}
+
+#[test]
+fn interactive_web_goal_rejects_fabricated_stale_irrelevant_and_wrong_query_evidence() {
+    let Some((dir, _url, mut ctx, _guard)) = scenario("interactive-unverified") else {
+        eprintln!("skipped: this machine has no installed browser for J.E.A.N. to own");
+        return;
+    };
+    let server = LocalServer::start(|path| {
+        let initial = if path.starts_with("/stale") {
+            "Filtered: telemetry (1 match)"
+        } else {
+            "All items shown"
+        };
+        http_ok(&format!(
+            "<!doctype html><html><body>+             <input id='filter' name='filter' placeholder='Search catalog'>+             <button id='apply' onclick=\"document.getElementById('results').innerText='Filtered: '+document.getElementById('filter').value+' (2 matches)';document.getElementById('banner').innerText='Welcome back, telemetry fan'\">Apply Filter</button>+             <div id='results'>{initial}</div><div id='banner'></div>+             </body></html>"
+        ))
+    });
+    ctx.config.browser.allowed_origins.push(server.origin());
+
+    for (path, query, evidence) in [
+        (
+            "/fabricated",
+            "telemetry",
+            "Filtered: telemetry (99 matches)",
+        ),
+        ("/stale", "telemetry", "Filtered: telemetry (2 matches)"),
+        ("/irrelevant", "telemetry", "Welcome back, telemetry fan"),
+        ("/wrong-query", "history", "Filtered: history (2 matches)"),
+    ] {
+        let model = FakeWebExplorerModel {
+            query,
+            claimed_evidence: Some(evidence),
+            ..FakeWebExplorerModel::new(false)
+        };
+        let report = run_interactive_goal(
+            &mut ctx,
+            &model,
+            &format!("{}{path}", server.origin()),
+            "Filter catalog for telemetry",
+            Some("scope-alpha"),
+            &mut ScriptedPrompt::approving(),
+            &AtomicBool::new(false),
+        )
+        .expect("unverified outcomes should settle cleanly");
+        assert_eq!(
+            report.state,
+            TaskState::Failed,
+            "{path}: {}",
+            report.summary
+        );
+        assert_eq!(report.actions_taken, 2, "{path}");
+        assert!(!report.verdict.is_proven(), "{path}");
+        assert!(report.evidence.is_empty(), "{path}");
+    }
+    assert!(ctx
+        .store
+        .list_knowledge_skills(Some("web"), false, 10)
+        .unwrap()
+        .is_empty());
+    assert!(ctx
+        .store
+        .list_playbooks(Some("scope-alpha"), 10)
+        .unwrap()
+        .is_empty());
+    assert!(ctx
+        .store
+        .recent_episodes(Some("scope-alpha"), 30)
+        .unwrap()
+        .iter()
+        .all(|episode| episode.kind != "task_success"));
+    cleanup(&dir);
+}
+
+#[test]
+fn interactive_web_goal_verifies_a_field_and_link_and_stops_after_an_action_error() {
+    let Some((dir, _url, mut ctx, _guard)) = scenario("interactive-target") else {
+        eprintln!("skipped: this machine has no installed browser for J.E.A.N. to own");
+        return;
+    };
+    let server = LocalServer::start(|path| {
+        http_ok(match path {
+            "/destination" => "<!doctype html><h1>Catalog details</h1>",
+            _ => "<!doctype html><label>Category <input></label><a href='/destination'>Details</a><label>Region <input oninput='this.remove()'></label>",
+        })
+    });
+    ctx.config.browser.allowed_origins.push(server.origin());
+    let url = format!("{}/start", server.origin());
+    let execute = |ctx: &mut Context, goal: &str, script: &'static [&'static str]| {
+        run_interactive_goal(
+            ctx,
+            &FakeWebExplorerModel {
+                script: Some(script),
+                ..FakeWebExplorerModel::new(false)
+            },
+            &url,
+            goal,
+            Some("scope-alpha"),
+            &mut ScriptedPrompt::approving(),
+            &AtomicBool::new(false),
+        )
+        .unwrap()
+    };
+
+    let field = execute(
+        &mut ctx,
+        "Set Category to Books",
+        &[
+            r#"{"kind":"type","id":0,"text":"Books"}"#,
+            r#"{"kind":"done","summary":"Invented extra claim","evidence":"Books"}"#,
+        ],
+    );
+    assert!(field.verdict.is_proven(), "{}", field.summary);
+    assert_eq!(field.summary, "Books");
+
+    let link = execute(
+        &mut ctx,
+        "Click the Details link",
+        &[
+            r#"{"kind":"click","id":1}"#,
+            r#"{"kind":"done","summary":"Opened details","evidence":"Catalog details"}"#,
+        ],
+    );
+    assert!(link.verdict.is_proven(), "{}", link.summary);
+    assert_eq!(link.url, format!("{}/destination", server.origin()));
+
+    let uncertain = execute(
+        &mut ctx,
+        "Set Region to South",
+        &[r#"{"kind":"type","id":2,"text":"South"}"#],
+    );
+    assert_eq!(uncertain.state, TaskState::NeedsAttention);
+    assert!(!uncertain.verdict.is_proven());
+    assert_eq!(uncertain.actions_taken, 0);
+    assert!(uncertain.summary.contains("could not be confirmed"));
+    cleanup(&dir);
+}
+
+#[test]
+fn dreamed_skill_reaches_a_changed_browser_target_and_requires_real_result() {
+    let Some((dir, _url, mut ctx, _guard)) = scenario("dream-transfer") else {
+        eprintln!("skipped: this machine has no installed browser for J.E.A.N. to own");
+        return;
+    };
+    let server = LocalServer::start(|_| http_ok(
+        "<!doctype html><title>New catalog</title><input id='new-filter' placeholder='Filter catalog'>\
+         <button onclick=\"document.getElementById('results').innerText='Filtered: '+document.getElementById('new-filter').value+' (2 matches)'\">Apply Filter</button>\
+         <div id='results'>All items shown</div>"
+    ));
+    ctx.config.browser.allowed_origins.push(server.origin());
+    let url = format!("{}/new-catalog", server.origin());
+    let goal = "Filter product catalog for telemetry";
+    let model = FakeWebExplorerModel { require_skill_hint: true, ..FakeWebExplorerModel::new(false) };
+    let before = run_interactive_goal(&mut ctx, &model, &url, goal, Some("scope-beta"),
+        &mut ScriptedPrompt::approving(), &AtomicBool::new(false)).unwrap();
+    assert!(!before.verdict.is_proven());
+    assert_eq!(before.actions_taken, 0);
+
+    // Seed two independently marked successful training runs. The test model
+    // deliberately uses a skill hint as its cue, so this measures the pipeline.
+    for id in ["training-a", "training-b"] {
+        let task = jean_store::TaskRecord::new(id.into(), goal.into(), Some("browser.local".into()), "{}".into());
+        ctx.store.insert_task(&task).unwrap();
+        for state in [TaskState::Running, TaskState::Verifying, TaskState::Succeeded] {
+            ctx.store.transition(id, state, None).unwrap();
+        }
+        ctx.store.set_outcome(id, "proven", "training result checked").unwrap();
+    }
+    jean_core::dream::dream(&ctx, None, None, &AtomicBool::new(false)).unwrap();
+    let model = FakeWebExplorerModel { require_skill_hint: true, ..FakeWebExplorerModel::new(false) };
+    let after = run_interactive_goal(&mut ctx, &model, &url, goal, Some("scope-beta"),
+        &mut ScriptedPrompt::approving(), &AtomicBool::new(false)).unwrap();
+    assert!(after.verdict.is_proven(), "{}", after.summary);
+    assert_eq!(after.actions_taken, 2);
+    assert!(model.seen_prompts.lock().unwrap().iter().any(|p| p.contains("- Skill [web]")));
     cleanup(&dir);
 }

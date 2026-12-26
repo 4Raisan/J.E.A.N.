@@ -18,6 +18,9 @@ use serde_json::json;
 pub(crate) struct Options {
     #[arg(long)]
     channel: String,
+    /// Apply operator authority to the validated plan for this request.
+    #[arg(long)]
+    authorize_plan: bool,
     #[arg(long)]
     workspace: Option<PathBuf>,
     #[arg(long)]
@@ -290,6 +293,9 @@ fn route(
                 pb.video_height,
                 report.url
             );
+            if report.verdict.is_proven() {
+                println!("watch_url: {}", report.url);
+            }
             if let Some(path) = &report.screenshot {
                 println!("Screenshot: {}", path.display());
             }
@@ -302,6 +308,15 @@ fn route(
             println!("reason: {}", report.verdict.detail());
         }
         return Ok(ExitCode::from(crate::phase3::browser_exit(&report) as u8));
+    }
+    if command == "/web" {
+        let (url, web_goal) = split_first(arguments);
+        anyhow::ensure!(
+            url.starts_with("https://") || url.starts_with("http://") || url.starts_with("file://"),
+            "Enter `/web <https://url> <what to accomplish on that page>`."
+        );
+        anyhow::ensure!(!web_goal.trim().is_empty(), "Enter what to accomplish on `{url}`.");
+        return crate::browser_goal::run(ctx, url, web_goal, prompt, cancel);
     }
     if command == "/windows" {
         let report = jean_core::mcp::call_tool(ctx, "cua", "list_windows", json!({}), prompt)?;
@@ -452,20 +467,41 @@ fn route(
         return Ok(ExitCode::SUCCESS);
     }
 
-    // 1) KNOWN TASK RECALL: check JEAN's procedural memory (`playbooks`) first.
+    // 1) KNOWN TASK RECALL: check JEAN's procedural memory (`playbooks`) first,
+    //    with adaptive fallback to the autonomous solver if a known playbook fails
+    //    due to environment drift (never bypassing policy denial or cancellation).
+    let mut playbook_fallback_reason: Option<String> = None;
+    event(json!({"kind":"progress","message":"Checking for a saved procedure…"}));
     if let Some(matched) = jean_core::playbooks::match_known_task(ctx, goal, scope.as_deref())? {
-        return crate::playbook::execute_playbook(
+        event(json!({"kind":"progress","message":"Running the saved procedure…"}));
+        let code = crate::playbook::execute_playbook(
             ctx,
             &matched.record,
             &matched.steps,
             workspace_path.as_deref(),
             prompt,
             cancel,
+        )?;
+        if code == ExitCode::SUCCESS
+            || code == ExitCode::from(5)
+            || code == ExitCode::from(130)
+            || cancel.raised()
+        {
+            return Ok(code);
+        }
+        println!(
+            "note: known playbook '{}' did not finish; retrying with autonomous solver",
+            crate::memory::terminal(&matched.record.name)
         );
+        playbook_fallback_reason = Some(format!(
+            "known playbook '{}' failed; adapted via autonomous solver",
+            matched.record.name
+        ));
     }
 
     // 2) NEW TASK AUTONOMOUS SOLVER: figure out the best grounded strategy across
     //    deterministic tools, desktop UIA, workspace files, browser, coding agents, or planning.
+    event(json!({"kind":"progress","message":"Choosing tools for this task…"}));
     let solver_model = if ctx.config.model.planning_enabled() {
         jean_core::build_model(&ctx.config.model).ok()
     } else {
@@ -590,6 +626,9 @@ fn route(
                     pb.video_height,
                     report.url
                 );
+                if report.verdict.is_proven() {
+                    println!("watch_url: {}", report.url);
+                }
                 if let Some(path) = &report.screenshot {
                     println!("Screenshot: {}", path.display());
                 }
@@ -617,7 +656,18 @@ fn route(
             } else {
                 println!("reason: {}", report.verdict.detail());
             }
-            if exit == 0 {
+            if exit == 0 && report.verdict.is_proven() {
+                let _ = jean_core::dream::record_task_reflection(
+                    ctx,
+                    "web",
+                    &url,
+                    goal,
+                    &report.title,
+                    playbook_fallback_reason.as_deref(),
+                    "verified browser outcome/screenshot cleanly",
+                    scope.as_deref(),
+                    Some(&report.task_id),
+                );
                 let _ = jean_core::playbooks::learn_from_verified_task(
                     ctx,
                     goal,
@@ -629,11 +679,20 @@ fn route(
                         verify_video,
                         video_query,
                     }],
-                    None,
+                    Some(&report.task_id),
                     started.elapsed().as_millis() as i64,
                 );
             }
             Ok(ExitCode::from(exit as u8))
+        }
+        jean_core::solver::TaskStrategy::BrowserGoal {
+            url,
+            goal: web_goal,
+            rationale,
+        } => {
+            println!("strategy: {rationale}");
+            let code = crate::browser_goal::run(ctx, &url, &web_goal, prompt, cancel)?;
+            Ok(code)
         }
         jean_core::solver::TaskStrategy::Delegate {
             goal: del_goal,

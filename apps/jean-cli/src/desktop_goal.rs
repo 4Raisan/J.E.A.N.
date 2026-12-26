@@ -19,6 +19,7 @@ use serde_json::{json, Value};
 
 const MAX_ACTIONS: usize = 10;
 const MAX_CONTROLS: usize = 160;
+const MAX_FAILED_ATTEMPTS: usize = 2;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -92,7 +93,7 @@ Return one JSON object. Use {"kind":"act","control":0,"action":{"kind":"invoke"}
 to act on a listed index. Action kinds: invoke, toggle, select, expand, collapse, set_focus, set_value (include a value string).
 The witness must be a listed index, and expect must be its exact expected new name, value, toggle, selection or expansion state.
 Choose an action only when a change in that witness would demonstrate progress. Never target a password field.
-Each observation is fresh. Do not reuse indices or repeat an action after an unverified result.
+Each observation is fresh. Do not reuse indices or repeat an action after an unverified result. If `failed_attempts` is non-empty, adapt by picking a different control, action, or witness based on the error shown.
 Use {"kind":"done"} only when current evidence and verified progress demonstrate the requested outcome.
 Use {"kind":"blocked","reason":"specific missing control or evidence"} when unable to continue."#;
 
@@ -287,7 +288,7 @@ pub(crate) fn run(
     let outcome = run_loop(ctx, &task_id, query, goal, request.launch, client.as_ref(), prompt, cancel);
     let elapsed_ms = started.elapsed().as_millis() as i64;
     match outcome {
-        Ok((ExitCode::SUCCESS, summary)) => {
+        Ok((ExitCode::SUCCESS, summary, recovered_from)) => {
             let _ = ctx.store.transition(&task_id, TaskState::Verifying, Some(&summary));
             let _ = ctx.store.append_event(
                 &task_id,
@@ -304,6 +305,17 @@ pub(crate) fn run(
                 75,
                 Some(&task_id),
             );
+            let _ = jean_core::dream::record_task_reflection(
+                ctx,
+                "desktop_ui",
+                query,
+                goal,
+                &summary,
+                recovered_from.as_deref(),
+                "verified UIA control witness state changed cleanly",
+                None,
+                Some(&task_id),
+            );
             let _ = jean_core::playbooks::learn_from_verified_task(
                 ctx,
                 &format!("In {query}, {goal}"),
@@ -318,7 +330,7 @@ pub(crate) fn run(
             );
             Ok(ExitCode::SUCCESS)
         }
-        Ok((code, summary)) => {
+        Ok((code, summary, _)) => {
             let state = if cancel.raised() {
                 TaskState::Cancelled
             } else {
@@ -370,10 +382,23 @@ fn run_loop(
     client: &dyn ModelClient,
     prompt: &mut dyn Prompter,
     cancel: &CancelFlag,
-) -> anyhow::Result<(ExitCode, String)> {
+) -> anyhow::Result<(ExitCode, String, Option<String>)> {
     ensure!(!cancel.raised(), "App task cancelled.");
     let selector = target(ctx, query, launch, prompt)?;
+    let transfer_hints = jean_core::dream::recall_for_transfer(
+        ctx,
+        &format!("{query}: {goal}"),
+        "desktop_ui",
+        None,
+        900,
+    )
+    .ok()
+    .map(|r| r.render_transfer_prompt_block(900))
+    .unwrap_or_default();
     let mut progress = Vec::new();
+    let mut failed_attempts: Vec<String> = Vec::new();
+    let mut recovered_from: Option<String> = None;
+
     for step in 0..=MAX_ACTIONS {
         ensure!(!cancel.raised(), "App task cancelled.");
         let observation = desktop::inspect(ctx, &selector)?;
@@ -389,16 +414,32 @@ fn run_loop(
                 .is_some_and(|patterns| !patterns.is_empty())),
             "This window exposed no usable accessibility controls for the task."
         );
-        let input = json!({"goal": goal, "controls": offered, "verified_steps": progress});
+        let input = json!({
+            "goal": goal,
+            "controls": offered,
+            "verified_steps": progress,
+            "failed_attempts": failed_attempts,
+            "transferred_hints": transfer_hints,
+        });
         let reply = client.generate(
             &ChatRequest::new(INSTRUCTIONS, input.to_string()),
             cancel.atomic(),
         )?;
         ensure!(!cancel.raised(), "App task cancelled.");
         ensure!(!reply.truncated(), "The model's app action was incomplete.");
-        match serde_json::from_str::<Proposal>(&reply.content)
-            .context("The model returned an invalid app action.")?
-        {
+        let proposal = match serde_json::from_str::<Proposal>(&reply.content) {
+            Ok(p) => p,
+            Err(e) => {
+                if failed_attempts.len() < MAX_FAILED_ATTEMPTS {
+                    let msg = format!("invalid JSON action: {e}");
+                    failed_attempts.push(msg.clone());
+                    recovered_from.get_or_insert(msg);
+                    continue;
+                }
+                return Err(e).context("The model returned an invalid app action.");
+            }
+        };
+        match proposal {
             Proposal::Done => {
                 ensure!(
                     !progress.is_empty(),
@@ -409,7 +450,7 @@ fn run_loop(
                     progress.len()
                 );
                 println!("result: {msg}");
-                return Ok((ExitCode::SUCCESS, msg));
+                return Ok((ExitCode::SUCCESS, msg, recovered_from));
             }
             Proposal::Blocked { reason } => {
                 let clean: String = ctx.redactor.redact(&reason).chars().take(400).collect();
@@ -418,7 +459,7 @@ fn run_loop(
                     progress.len()
                 );
                 println!("reason: {clean}");
-                return Ok((ExitCode::from(1), clean));
+                return Ok((ExitCode::from(1), clean, recovered_from));
             }
             Proposal::Act {
                 control,
@@ -440,35 +481,100 @@ fn run_loop(
                         })
                 };
                 let (pattern, action) = action.resolve()?;
-                let source = lookup(control)?;
-                let evidence = lookup(witness)?;
+                let source = match lookup(control) {
+                    Ok(c) => c,
+                    Err(e) if failed_attempts.len() < MAX_FAILED_ATTEMPTS => {
+                        let msg = ctx.redactor.redact(&e.to_string());
+                        failed_attempts.push(msg.clone());
+                        recovered_from.get_or_insert(msg);
+                        continue;
+                    }
+                    Err(e) => return Err(e),
+                };
+                let evidence = match lookup(witness) {
+                    Ok(c) => c,
+                    Err(e) if failed_attempts.len() < MAX_FAILED_ATTEMPTS => {
+                        let msg = ctx.redactor.redact(&e.to_string());
+                        failed_attempts.push(msg.clone());
+                        recovered_from.get_or_insert(msg);
+                        continue;
+                    }
+                    Err(e) => return Err(e),
+                };
                 let pattern_ok = pattern == "Focus"
                     || source.patterns.iter().any(|item| item.name() == pattern);
-                ensure!(
-                    source.is_enabled && pattern_ok,
-                    "The chosen control does not support the proposed action."
-                );
+                if !source.is_enabled || !pattern_ok {
+                    let msg = "The chosen control is disabled or does not support the proposed action.";
+                    if failed_attempts.len() < MAX_FAILED_ATTEMPTS {
+                        failed_attempts.push(msg.to_owned());
+                        recovered_from.get_or_insert(msg.to_owned());
+                        continue;
+                    }
+                    anyhow::bail!("{msg}");
+                }
                 ensure!(
                     !expect.trim().is_empty() && expect.chars().count() <= 300,
                     "The model did not give a usable verification condition."
                 );
                 let action_name = action.name();
-                let report = desktop::act(
+                let control_sel = match locate_control(controls, source) {
+                    Ok(s) => s,
+                    Err(e) if failed_attempts.len() < MAX_FAILED_ATTEMPTS => {
+                        let msg = ctx.redactor.redact(&e.to_string());
+                        failed_attempts.push(msg.clone());
+                        recovered_from.get_or_insert(msg);
+                        continue;
+                    }
+                    Err(e) => return Err(e),
+                };
+                let witness_sel = match locate_control(controls, evidence) {
+                    Ok(s) => s,
+                    Err(e) if failed_attempts.len() < MAX_FAILED_ATTEMPTS => {
+                        let msg = ctx.redactor.redact(&e.to_string());
+                        failed_attempts.push(msg.clone());
+                        recovered_from.get_or_insert(msg);
+                        continue;
+                    }
+                    Err(e) => return Err(e),
+                };
+                let report = match desktop::act(
                     ctx,
                     &ActRequest {
                         window: selector.clone(),
-                        control: locate_control(controls, source)?,
+                        control: control_sel,
                         action,
-                        witness: Some(locate_control(controls, evidence)?),
+                        witness: Some(witness_sel),
                         expect: Some(expect),
                         capture: false,
                     },
                     prompt,
-                )?;
-                if !report.is_proven() || !report.changed || report.uncertain.is_some() {
-                    let msg = "app action could not be confirmed; check the window before retrying";
+                ) {
+                    Ok(r) => r,
+                    Err(e)
+                        if failed_attempts.len() < MAX_FAILED_ATTEMPTS
+                            && !matches!(e, jean_core::CoreError::Policy(_)) =>
+                    {
+                        let msg = ctx.redactor.redact(&e.to_string());
+                        failed_attempts.push(msg.clone());
+                        recovered_from.get_or_insert(msg);
+                        continue;
+                    }
+                    Err(e) => return Err(e.into()),
+                };
+                if report.uncertain.is_some() {
+                    let msg = "app action left uncertain desktop state; check the window before retrying";
                     println!("result: {msg}");
-                    return Ok((ExitCode::from(1), msg.to_owned()));
+                    return Ok((ExitCode::from(1), msg.to_owned(), recovered_from));
+                }
+                if !report.is_proven() || !report.changed {
+                    let msg = "app action did not change the witness as expected";
+                    if failed_attempts.len() < MAX_FAILED_ATTEMPTS {
+                        failed_attempts.push(msg.to_owned());
+                        recovered_from.get_or_insert(msg.to_owned());
+                        continue;
+                    }
+                    println!("result: app action could not be confirmed; check the window before retrying");
+                    return Ok((ExitCode::from(1), msg.to_owned(), recovered_from));
                 }
                 let label = ctx.redactor.redact(&source.name);
                 let _ = ctx.store.append_event(
@@ -484,6 +590,22 @@ fn run_loop(
         }
     }
     unreachable!("last iteration returns on every proposal");
+}
+
+#[cfg(test)]
+fn record_recovery_or_fail(
+    failed_attempts: &mut Vec<String>,
+    recovered_from: &mut Option<String>,
+    err: impl Into<String>,
+) -> bool {
+    if failed_attempts.len() < MAX_FAILED_ATTEMPTS {
+        let msg = err.into();
+        failed_attempts.push(msg.clone());
+        recovered_from.get_or_insert(msg);
+        true
+    } else {
+        false
+    }
 }
 
 fn target(
@@ -743,5 +865,59 @@ mod tests {
             locate_control(&controls, &controls[4]).unwrap(),
             ControlSelector::Name(long_label)
         );
+    }
+
+    #[test]
+    fn desktop_goal_bounded_recovery_and_skill_reflection_persist_cleanly() {
+        let dir = std::env::temp_dir().join(format!(
+            "jean-desktop-goal-recover-{}-{}",
+            std::process::id(),
+            jean_store::now_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let ctx = Context::for_test(&dir);
+
+        let mut failed = Vec::new();
+        let mut recovered = None;
+        assert!(record_recovery_or_fail(
+            &mut failed,
+            &mut recovered,
+            "first control witness did not match"
+        ));
+        assert!(record_recovery_or_fail(
+            &mut failed,
+            &mut recovered,
+            "second selector ambiguous"
+        ));
+        assert!(
+            !record_recovery_or_fail(&mut failed, &mut recovered, "third failure"),
+            "recovery retries must stay strictly bounded"
+        );
+        assert_eq!(failed.len(), MAX_FAILED_ATTEMPTS);
+
+        let id = "t-dg-rec";
+        ctx.store.insert_task(&TaskRecord::new(id.into(), "Toggle option and verify label".into(), Some("desktop".into()), "{}".into())).unwrap();
+        for state in [TaskState::Running, TaskState::Verifying, TaskState::Succeeded] {
+            ctx.store.transition(id, state, None).unwrap();
+        }
+        ctx.store.set_outcome(id, "proven", "verified label changed cleanly").unwrap();
+        let skill = jean_core::dream::record_task_reflection(
+            &ctx,
+            "desktop_ui",
+            "SampleApp",
+            "Toggle option and verify label",
+            "Selected button via AutomationId after first label miss",
+            recovered.as_deref(),
+            "verified label changed cleanly",
+            None,
+            Some("t-dg-rec"),
+        )
+        .unwrap()
+        .expect("reflection must distill desktop_ui skill");
+        assert_eq!(skill.domain, "desktop_ui");
+        assert!(skill.pitfalls.contains("first control witness"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

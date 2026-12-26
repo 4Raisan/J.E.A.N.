@@ -87,6 +87,9 @@ pub enum BrowserError {
     /// The CDP call failed: a timeout, a missing element, a page that went away.
     #[error("the browser refused the action: {reason}")]
     Action { reason: String },
+    /// The control rejected the action before any interaction was dispatched.
+    #[error("the browser did not perform the action: {reason}")]
+    ActionNotPerformed { reason: String },
     /// A navigation the configuration does not cover.
     #[error("{url} is not covered by browser.allowed_origins ({allowed:?})")]
     OriginDenied { url: String, allowed: String },
@@ -221,6 +224,37 @@ pub struct MediaPlaybackState {
     pub video_height: u32,
     pub title: String,
     pub ad_showing: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DomElement {
+    pub id: usize,
+    pub tag: String,
+    pub role: String,
+    pub kind: String,
+    pub name: String,
+    pub text: String,
+    pub value: String,
+    pub placeholder: String,
+    pub href: String,
+    pub disabled: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PageObservation {
+    pub url: String,
+    pub title: String,
+    pub text_excerpt: String,
+    pub elements: Vec<DomElement>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WebAction {
+    Click { id: usize },
+    Type { id: usize, text: String, submit: bool },
+    Select { id: usize, value: String },
+    Scroll { direction: String },
+    Wait { ms: u64 },
 }
 
 /// Whether `url` points to a YouTube host over HTTP(S).
@@ -544,6 +578,273 @@ impl OwnedBrowser {
             title: val["title"].as_str().unwrap_or_default().to_owned(),
             ad_showing: val["ad_showing"].as_bool().unwrap_or(false),
         })
+    }
+
+    /// Capture a structured, bounded observation of visible interactive elements and readable text.
+    ///
+    /// Strictly excludes password fields (`type="password"`, `autocomplete*="password"`), enforces
+    /// origin revalidation before and after probing, and tags eligible interactive elements with
+    /// sequential `data-jean-el` indices for subsequent [`OwnedBrowser::perform_web_action`] calls.
+    pub fn observe_interactive_dom(
+        &mut self,
+        config: &BrowserConfig,
+        max_elements: usize,
+    ) -> Result<PageObservation> {
+        let before_url = self.revalidate_origin(config)?;
+        let cap = max_elements.clamp(1, 80);
+        let js = format!(
+            r#"(() => {{
+                const cap = {cap};
+                for (const prev of document.querySelectorAll('[data-jean-el]')) {{
+                    prev.removeAttribute('data-jean-el');
+                }}
+                const isPassword = (el) => {{
+                    if (!el || !el.tagName) return false;
+                    const tag = el.tagName.toLowerCase();
+                    if (tag === 'input') {{
+                        const t = String(el.getAttribute('type') || el.type || '').toLowerCase();
+                        if (t === 'password') return true;
+                    }}
+                    const ac = String(el.getAttribute('autocomplete') || '').toLowerCase();
+                    return ac.includes('password');
+                }};
+                const isVisible = (el) => {{
+                    if (!el || typeof el.getBoundingClientRect !== 'function') return false;
+                    const style = window.getComputedStyle(el);
+                    if (!style || style.display === 'none' || style.visibility === 'hidden' || Number(style.opacity || '1') === 0) return false;
+                    const rect = el.getBoundingClientRect();
+                    return rect.width > 0 && rect.height > 0;
+                }};
+                const clip = (s, n) => String(s || '').replace(/\s+/g, ' ').trim().slice(0, n);
+                const labelFor = (el) => {{
+                    const aria = el.getAttribute('aria-label');
+                    if (aria) return clip(aria, 80);
+                    if (el.id) {{
+                        const lbl = document.querySelector('label[for="' + CSS.escape(el.id) + '"]');
+                        if (lbl) return clip(lbl.innerText, 80);
+                    }}
+                    const parentLbl = el.closest('label');
+                    if (parentLbl) return clip(parentLbl.innerText, 80);
+                    return clip(el.getAttribute('name') || el.getAttribute('title') || '', 80);
+                }};
+                const sel = 'a[href],button,input,select,textarea,[role="button"],[role="link"],[role="textbox"],[role="combobox"],[role="tab"],summary,[tabindex]';
+                const nodes = Array.from(document.querySelectorAll(sel));
+                const seen = new Set();
+                const elements = [];
+                for (const el of nodes) {{
+                    if (elements.length >= cap) break;
+                    if (seen.has(el)) continue;
+                    seen.add(el);
+                    if (isPassword(el) || !isVisible(el)) continue;
+                    const tag = el.tagName.toLowerCase();
+                    const kind = clip(el.getAttribute('type') || '', 24);
+                    if (tag === 'input' && kind.toLowerCase() === 'hidden') continue;
+                    const id = elements.length;
+                    el.setAttribute('data-jean-el', String(id));
+                    const text = clip(el.innerText || el.getAttribute('value') || '', 120);
+                    const rawValue = (tag === 'input' || tag === 'textarea' || tag === 'select') ? String(el.value || '') : '';
+                    const val = rawValue.length <= 120 ? rawValue : '';
+                    elements.push({{
+                        id,
+                        tag,
+                        role: clip(el.getAttribute('role') || '', 32),
+                        kind,
+                        name: labelFor(el),
+                        text,
+                        value: val,
+                        placeholder: clip(el.getAttribute('placeholder') || '', 80),
+                        href: tag === 'a' ? clip(el.href || '', 180) : '',
+                        disabled: Boolean(el.disabled || el.getAttribute('aria-disabled') === 'true')
+                    }});
+                }}
+                const bodyText = document.body ? String(document.body.innerText || '') : '';
+                const readable = bodyText.replace(/\n{{3,}}/g, '\n\n').trim();
+                const bounded = readable.slice(0, 1800);
+                const textExcerpt = readable.length <= bounded.length ? bounded : bounded.slice(0, Math.max(0, bounded.lastIndexOf('\n')));
+                return {{
+                    url: String(window.location.href || ''),
+                    title: clip(document.title || '', 160),
+                    text_excerpt: textExcerpt,
+                    elements
+                }};
+            }})()"#
+        );
+        let val = self.eval_json(&js)?;
+        let post_url = self.revalidate_origin(config)?;
+        if before_url != post_url || val["url"].as_str() != Some(post_url.as_str()) {
+            return Err(BrowserError::Action {
+                reason: "page navigated while reading the DOM".to_owned(),
+            });
+        }
+        let mut elements = Vec::new();
+        if let Some(arr) = val["elements"].as_array() {
+            for item in arr.iter().take(cap) {
+                elements.push(DomElement {
+                    id: item["id"].as_u64().unwrap_or(0) as usize,
+                    tag: item["tag"].as_str().unwrap_or_default().to_owned(),
+                    role: item["role"].as_str().unwrap_or_default().to_owned(),
+                    kind: item["kind"].as_str().unwrap_or_default().to_owned(),
+                    name: item["name"].as_str().unwrap_or_default().to_owned(),
+                    text: item["text"].as_str().unwrap_or_default().to_owned(),
+                    value: item["value"].as_str().unwrap_or_default().to_owned(),
+                    placeholder: item["placeholder"].as_str().unwrap_or_default().to_owned(),
+                    href: item["href"].as_str().unwrap_or_default().to_owned(),
+                    disabled: item["disabled"].as_bool().unwrap_or(false),
+                });
+            }
+        }
+        Ok(PageObservation {
+            url: post_url,
+            title: val["title"].as_str().unwrap_or_default().to_owned(),
+            text_excerpt: val["text_excerpt"].as_str().unwrap_or_default().to_owned(),
+            elements,
+        })
+    }
+
+    /// Perform one bounded action against a previously observed DOM element, enforcing origin
+    /// revalidation before and after execution and refusing password fields.
+    pub fn perform_web_action(
+        &mut self,
+        config: &BrowserConfig,
+        action: &WebAction,
+    ) -> Result<String> {
+        let _ = self.revalidate_origin(config)?;
+        let summary = match action {
+            WebAction::Click { id } => {
+                let sel = format!("[data-jean-el='{id}']");
+                self.ensure_not_password_element(&sel)?;
+                let _ = self.eval_json(&format!(
+                    "(() => {{ const el = document.querySelector(\"{sel}\"); if (el) el.scrollIntoView({{block:'center',inline:'nearest'}}); return Boolean(el); }})()"
+                ));
+                self.click_with_timeout(&sel, Duration::from_secs(5))?;
+                format!("clicked element #{id}")
+            }
+            WebAction::Type { id, text, submit } => {
+                let sel = format!("[data-jean-el='{id}']");
+                self.ensure_not_password_element(&sel)?;
+                let ready = self.eval_json(&format!(
+                    r#"(() => {{
+                        const el = document.querySelector("{sel}");
+                        if (!el || el.readOnly || el.disabled || el.getAttribute('aria-disabled') === 'true') return false;
+                        el.scrollIntoView({{block:'center',inline:'nearest'}});
+                        el.focus();
+                        if ('value' in el && !el.readOnly && !el.disabled) {{
+                            el.value = '';
+                            el.dispatchEvent(new Event('input', {{ bubbles: true }}));
+                        }}
+                        return true;
+                    }})()"#
+                ))?;
+                match ready.as_bool() {
+                    Some(true) => {}
+                    Some(false) => return Err(BrowserError::ActionNotPerformed {
+                        reason: format!("element #{id} was unavailable or read-only before typing"),
+                    }),
+                    None => return Err(BrowserError::Action {
+                        reason: format!("element #{id} returned an unexpected result before typing"),
+                    }),
+                }
+                let tab = self.tab()?;
+                let el = tab
+                    .wait_for_element_with_custom_timeout(&sel, Duration::from_secs(5))
+                    .map_err(|e| BrowserError::Action {
+                        reason: format!("element #{id} not interactable: {e}"),
+                    })?;
+                el.click()?;
+                el.type_into(text)?;
+                if *submit {
+                    tab.press_key("Enter")?;
+                }
+                format!("typed {} char(s) into element #{id}", text.chars().count())
+            }
+            WebAction::Select { id, value } => {
+                let sel = format!("[data-jean-el='{id}']");
+                self.ensure_not_password_element(&sel)?;
+                let val_json = serde_json::to_string(value).unwrap_or_else(|_| "\"\"".to_owned());
+                let res = self.eval_json(&format!(
+                    r#"(() => {{
+                        const el = document.querySelector("{sel}");
+                        if (!el || el.tagName.toLowerCase() !== 'select') return 'missing';
+                        const want = {val_json};
+                        const wantLow = want.toLowerCase();
+                        for (const opt of Array.from(el.options)) {{
+                            if (opt.value === want || (opt.text || '').trim().toLowerCase() === wantLow) {{
+                                if (opt.disabled || opt.closest('optgroup:disabled')) return 'no_match';
+                                el.value = opt.value;
+                                el.dispatchEvent(new Event('input', {{ bubbles: true }}));
+                                el.dispatchEvent(new Event('change', {{ bubbles: true }}));
+                                return 'ok';
+                            }}
+                        }}
+                        return 'no_match';
+                    }})()"#
+                ))?;
+                match res.as_str() {
+                    Some("ok") => format!("selected {value:?} on element #{id}"),
+                    Some("no_match") => {
+                        return Err(BrowserError::ActionNotPerformed {
+                            reason: format!("option {value:?} was not found on select #{id}"),
+                        });
+                    }
+                    Some("missing") => {
+                        return Err(BrowserError::ActionNotPerformed {
+                            reason: format!("select element #{id} was not found"),
+                        });
+                    }
+                    _ => {
+                        return Err(BrowserError::Action {
+                            reason: format!("select element #{id} returned an unexpected result"),
+                        });
+                    }
+                }
+            }
+            WebAction::Scroll { direction } => {
+                let dir = direction.trim().to_ascii_lowercase();
+                let script = match dir.as_str() {
+                    "up" => "window.scrollBy(0, -500); true",
+                    "top" => "window.scrollTo(0, 0); true",
+                    "bottom" => "window.scrollTo(0, document.body.scrollHeight); true",
+                    _ => "window.scrollBy(0, 500); true",
+                };
+                let _ = self.eval_json(script)?;
+                format!("scrolled {dir}")
+            }
+            WebAction::Wait { ms } => {
+                let capped = (*ms).clamp(50, 5000);
+                std::thread::sleep(Duration::from_millis(capped));
+                format!("waited {capped}ms")
+            }
+        };
+        std::thread::sleep(Duration::from_millis(150));
+        let post_url = self.revalidate_origin(config)?;
+        Ok(format!("{summary} (at {post_url})"))
+    }
+
+    fn ensure_not_password_element(&mut self, selector: &str) -> Result<()> {
+        let sel_json = serde_json::to_string(selector).unwrap_or_else(|_| "\"\"".to_owned());
+        let status = self.eval_json(&format!(
+            r#"(() => {{
+                const el = document.querySelector({sel_json});
+                if (!el) return 'missing';
+                const tag = el.tagName.toLowerCase();
+                const typeAttr = String(el.getAttribute('type') || el.type || '').toLowerCase();
+                const ac = String(el.getAttribute('autocomplete') || '').toLowerCase();
+                if ((tag === 'input' && typeAttr === 'password') || ac.includes('password')) return 'password';
+                return 'ok';
+            }})()"#
+        ))?;
+        match status.as_str() {
+            Some("ok") => Ok(()),
+            Some("password") => Err(BrowserError::ActionNotPerformed {
+                reason: "refusing to interact with a password field".to_owned(),
+            }),
+            Some("missing") => Err(BrowserError::ActionNotPerformed {
+                reason: format!("target element {selector} is not currently present on the page"),
+            }),
+            _ => Err(BrowserError::Action {
+                reason: format!("could not inspect target element {selector}"),
+            }),
+        }
     }
 
     /// When positioned on a YouTube search or homepage, locate the best organic playable video
