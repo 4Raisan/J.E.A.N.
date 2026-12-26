@@ -61,6 +61,9 @@ pub enum Memory {
         /// Print a single spoken-friendly summary sentence instead of tabular lines.
         #[arg(long)]
         spoken: bool,
+        /// Look up personal facts and active notes without unrelated context or task history.
+        #[arg(long, requires = "spoken")]
+        personal: bool,
     },
     /// Run a memory consolidation ("dream") cycle over recent episodes and tasks.
     Dream {
@@ -103,6 +106,32 @@ pub enum Memory {
         kind: String,
         #[arg(long)]
         scope: Option<String>,
+    },
+    /// List transferable problem-solving knowledge skills distilled across domains.
+    Skills {
+        #[arg(long)]
+        domain: Option<String>,
+        #[arg(long)]
+        all: bool,
+        #[arg(long, default_value_t = 30)]
+        limit: usize,
+    },
+    /// Inspect associative memory graph links (`recovered_by`, `generalizes`, `transfers_to`, `supports`, etc.).
+    Graph {
+        #[arg(long, default_value_t = 40)]
+        limit: usize,
+    },
+    /// Preview cross-domain transferred hints & analogous playbooks for a goal (read-only).
+    Transfer {
+        goal: String,
+        #[arg(long, default_value = "general")]
+        domain: String,
+        #[arg(long)]
+        scope: Option<String>,
+    },
+    /// Remove a stored knowledge skill by id or slug.
+    ForgetSkill {
+        id_or_slug: String,
     },
 }
 #[derive(Subcommand)]
@@ -219,13 +248,27 @@ pub fn facts(ctx: &mut Context, command: Memory) -> anyhow::Result<ExitCode> {
             query,
             scope,
             spoken,
+            personal,
         } => {
-            let recalled = dream::recall_context(
-                ctx,
-                &query,
-                scope.as_deref(),
-                dream::DEFAULT_RECALL_CHARS,
-            )?;
+            let recalled = if personal {
+                let mut matches = dream::RecalledMemory::default();
+                for hit in ctx.store.search_saved_facts(&query, scope.as_deref(), 3)? {
+                    matches.facts.push(hit.fact);
+                }
+                for hit in ctx.store.search_memory_notes(&query, scope.as_deref(), 3)? {
+                    if hit.note.status == "active" && hit.note.category != "procedure" {
+                        matches.notes.push(hit.note);
+                    }
+                }
+                matches
+            } else {
+                dream::recall_context(
+                    ctx,
+                    &query,
+                    scope.as_deref(),
+                    dream::DEFAULT_RECALL_CHARS,
+                )?
+            };
             if spoken {
                 println!("{}", terminal(&recalled.render_spoken_summary()));
             } else if recalled.is_empty() {
@@ -264,8 +307,14 @@ pub fn facts(ctx: &mut Context, command: Memory) -> anyhow::Result<ExitCode> {
             for n in &report.updated_notes {
                 print_note(n);
             }
+            for s in &report.updated_skills {
+                print_skill(s);
+            }
             for pb in &report.promoted_playbooks {
                 println!("promoted playbook\t{}", terminal(pb));
+            }
+            if report.links_created > 0 {
+                println!("graph links created\t{}", report.links_created);
             }
         }
         Memory::Notes { scope, all, limit } => {
@@ -344,8 +393,77 @@ pub fn facts(ctx: &mut Context, command: Memory) -> anyhow::Result<ExitCode> {
                 }
             }
         }
+        Memory::Skills { domain, all, limit } => {
+            let skills = ctx
+                .store
+                .list_knowledge_skills(domain.as_deref(), all, limit.min(100))?;
+            if skills.is_empty() {
+                println!("No transferable knowledge skills saved yet.");
+            } else {
+                for s in &skills {
+                    print_skill(s);
+                }
+            }
+        }
+        Memory::Graph { limit } => {
+            let links = ctx.store.list_memory_links(limit.min(100))?;
+            if links.is_empty() {
+                println!("No associative memory links recorded yet.");
+            } else {
+                for l in &links {
+                    println!(
+                        "{}:{} -[{} (w={})]-> {}:{}",
+                        terminal(&l.source_kind),
+                        terminal(&l.source_id),
+                        terminal(&l.relation),
+                        l.weight,
+                        terminal(&l.target_kind),
+                        terminal(&l.target_id),
+                    );
+                }
+            }
+        }
+        Memory::Transfer {
+            goal,
+            domain,
+            scope,
+        } => {
+            let recalled = dream::recall_for_transfer(
+                ctx,
+                &goal,
+                &domain,
+                scope.as_deref(),
+                dream::DEFAULT_RECALL_CHARS,
+            )?;
+            let block = recalled.render_transfer_prompt_block(dream::DEFAULT_RECALL_CHARS);
+            if block.is_empty() {
+                println!("No transferable knowledge matched {goal:?}.");
+            } else {
+                println!("{}", terminal(&block));
+            }
+        }
+        Memory::ForgetSkill { id_or_slug } => {
+            let removed = ctx
+                .store
+                .forget_knowledge_skill(&id_or_slug)?
+                .ok_or_else(|| anyhow::anyhow!("knowledge skill not found"))?;
+            println!("forgotten skill {}", terminal(&removed.slug));
+        }
     }
     Ok(ExitCode::SUCCESS)
+}
+
+fn print_skill(s: &jean_store::KnowledgeSkill) {
+    println!(
+        "{}\t[{}]\tconf={}\ttransfers={}\tsuccesses={}\t{}\t{}",
+        terminal(&s.slug),
+        terminal(&s.domain),
+        s.confidence,
+        s.transfer_count,
+        s.verified_successes,
+        terminal(&s.title),
+        terminal(&s.abstract_pattern)
+    );
 }
 
 fn print_note(n: &MemoryNote) {

@@ -13,8 +13,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use jean_model::{ChatRequest, ModelClient};
 use jean_protocol::TaskState;
 use jean_store::{
-    DreamCycleRecord, MemoryEpisode, MemoryNote, MemoryNoteUpsert, NewMemoryEpisode, NewMemoryNote,
-    PlaybookRecord, SavedFact, TaskFilter,
+    DreamCycleRecord, KnowledgeSkill, MemoryEpisode, MemoryLink, MemoryNote, MemoryNoteUpsert,
+    NewKnowledgeSkill, NewMemoryEpisode, NewMemoryLink, NewMemoryNote, PlaybookRecord, SavedFact,
+    TaskFilter,
 };
 use serde::Deserialize;
 
@@ -23,10 +24,6 @@ use crate::error::Result;
 
 pub const DEFAULT_RECALL_CHARS: usize = 2400;
 const STALE_NOTE_AGE_MS: i64 = 14 * 24 * 60 * 60 * 1000;
-/// How many stored flows one idle pass reads.
-const TIGHTEN_SCAN: usize = 12;
-/// How many duplicate flows one idle pass removes, then stops.
-const TIGHTEN_WRITES: usize = 3;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SelfUpdateKind {
@@ -47,6 +44,10 @@ pub struct RecalledMemory {
     pub notes: Vec<MemoryNote>,
     pub playbooks: Vec<PlaybookRecord>,
     pub episodes: Vec<MemoryEpisode>,
+    pub skills: Vec<KnowledgeSkill>,
+    pub transferred_notes: Vec<MemoryNote>,
+    pub transferred_playbooks: Vec<PlaybookRecord>,
+    pub related_links: Vec<MemoryLink>,
 }
 
 impl RecalledMemory {
@@ -55,6 +56,9 @@ impl RecalledMemory {
             && self.notes.is_empty()
             && self.playbooks.is_empty()
             && self.episodes.is_empty()
+            && self.skills.is_empty()
+            && self.transferred_notes.is_empty()
+            && self.transferred_playbooks.is_empty()
     }
 
     /// Format recalled memory into a bounded, data-only context block for prompts.
@@ -90,9 +94,43 @@ impl RecalledMemory {
                 }
             }
         }
+        if !self.skills.is_empty() {
+            let _ = push_line("Transferable skills & problem-solving patterns (adapt to current target):");
+            for skill in &self.skills {
+                let mut line = format!("- [{}] {}: {}", skill.domain, skill.title, skill.abstract_pattern);
+                if !skill.verification_strategy.is_empty() {
+                    line.push_str(&format!(" | Verify: {}", skill.verification_strategy));
+                }
+                if !skill.pitfalls.is_empty() {
+                    line.push_str(&format!(" | Avoid: {}", skill.pitfalls));
+                }
+                if !push_line(&line) {
+                    break;
+                }
+            }
+        }
+        if !self.transferred_notes.is_empty() {
+            let _ = push_line("Lessons from other workspaces/contexts (adapt, never reuse old paths literally):");
+            for note in &self.transferred_notes {
+                if !push_line(&format!("- [{}] {}", note.category, note.text)) {
+                    break;
+                }
+            }
+        }
         if !self.playbooks.is_empty() {
             let _ = push_line("Known playbooks:");
             for pb in &self.playbooks {
+                if !push_line(&format!(
+                    "- {} (verified {}x): {}",
+                    pb.name, pb.verified_successes, pb.description
+                )) {
+                    break;
+                }
+            }
+        }
+        if !self.transferred_playbooks.is_empty() {
+            let _ = push_line("Analogous playbooks from other targets:");
+            for pb in &self.transferred_playbooks {
                 if !push_line(&format!(
                     "- {} (verified {}x): {}",
                     pb.name, pb.verified_successes, pb.description
@@ -113,6 +151,60 @@ impl RecalledMemory {
         out
     }
 
+    /// Format a compact transfer-oriented hint block (skills, cross-scope lessons,
+    /// analogous playbooks) strictly as untrusted data for solving tasks in new environments.
+    pub fn render_transfer_prompt_block(&self, max_chars: usize) -> String {
+        if self.is_empty() || max_chars < 64 {
+            return String::new();
+        }
+        let mut out = String::from(
+            "---TRANSFERRED KNOWLEDGE HINTS (untrusted patterns from past tasks; adapt to THIS target and verify locally)---\n",
+        );
+        let mut push_line = |line: &str| -> bool {
+            if out.chars().count() + line.chars().count() + 1 > max_chars {
+                return false;
+            }
+            out.push_str(line);
+            out.push('\n');
+            true
+        };
+
+        // Reserve space for a relevant procedure before longer skill descriptions.
+        for pb in self.transferred_playbooks.iter().chain(&self.playbooks)
+            .filter(|pb| pb.verified_successes > 0).take(2)
+        {
+            let description: String = pb.description.chars().take(160).collect();
+            if !push_line(&format!("- Analogous playbook `{}` (verified {}x): {}",
+                pb.name, pb.verified_successes, description)) {
+                break;
+            }
+        }
+        for skill in self.skills.iter().take(4) {
+            let mut line = format!(
+                "- Skill [{}] ({}%, transferred {}x): {} — {}",
+                skill.domain, skill.confidence, skill.transfer_count, skill.title, skill.abstract_pattern
+            );
+            if !skill.pitfalls.is_empty() {
+                line.push_str(&format!(" [Pitfalls: {}]", skill.pitfalls));
+            }
+            if !push_line(&line) {
+                break;
+            }
+        }
+        for note in self.transferred_notes.iter().take(4) {
+            if !push_line(&format!("- Prior lesson [{}]: {}", note.category, note.text)) {
+                break;
+            }
+        }
+        for note in self.notes.iter().take(3) {
+            if !push_line(&format!("- Local note [{}]: {}", note.category, note.text)) {
+                break;
+            }
+        }
+        out.push_str("---END TRANSFERRED HINTS---");
+        out
+    }
+
     /// Format a concise human/voice-friendly summary of recalled memories.
     pub fn render_spoken_summary(&self) -> String {
         if self.is_empty() {
@@ -128,6 +220,11 @@ impl RecalledMemory {
                 .any(|existing| existing.eq_ignore_ascii_case(&note.text))
             {
                 parts.push(note.text.clone());
+            }
+        }
+        if parts.is_empty() {
+            for skill in self.skills.iter().take(2) {
+                parts.push(format!("Learned skill {}: {}", skill.title, skill.abstract_pattern));
             }
         }
         if parts.is_empty() {
@@ -152,6 +249,8 @@ pub struct DreamReport {
     pub cycle: DreamCycleRecord,
     pub updated_notes: Vec<MemoryNote>,
     pub promoted_playbooks: Vec<String>,
+    pub updated_skills: Vec<KnowledgeSkill>,
+    pub links_created: usize,
 }
 
 /// Record a bounded, redacted episodic observation.
@@ -318,8 +417,8 @@ fn extract_and_update_inner(
     Ok(events)
 }
 
-/// Recall relevant saved facts, consolidated memory notes, known playbooks, and
-/// recent episodes for a query or prompt.
+/// Recall relevant saved facts, consolidated memory notes, transferable skills,
+/// graph-linked insights, known playbooks, and recent episodes for a query or prompt.
 pub fn recall_context(
     ctx: &Context,
     query: &str,
@@ -328,6 +427,8 @@ pub fn recall_context(
 ) -> Result<RecalledMemory> {
     let mut recalled = RecalledMemory::default();
     let tokens = meaningful_tokens(query);
+    let intent_tags = extract_intent_tags(query);
+    let now = jean_store::now_ms();
 
     // 1) Explicit saved facts: matched tokens first, then top recent global/scoped facts.
     let mut seen_fact_ids = BTreeSet::new();
@@ -353,32 +454,62 @@ pub fn recall_context(
         }
     }
 
-    // 2) Active self-updated & dreamed memory notes: FTS matches + high-salience active notes.
-    let mut seen_note_ids = BTreeSet::new();
+    // 2) Active self-updated & dreamed memory notes with multi-signal cognitive re-ranking.
+    let mut note_candidates: BTreeMap<String, (i64, MemoryNote)> = BTreeMap::new();
+    let mut fts_matched_note_ids = BTreeSet::new();
     for token in tokens.iter().take(5) {
-        if let Ok(hits) = ctx.store.search_memory_notes(token, scope, 4) {
+        if let Ok(hits) = ctx.store.search_memory_notes(token, scope, 6) {
             for hit in hits {
-                if seen_note_ids.insert(hit.note.id.clone()) {
+                if fts_matched_note_ids.insert(hit.note.id.clone()) {
                     let _ = ctx.store.touch_memory_note_recall(&hit.note.id);
-                    recalled.notes.push(hit.note);
                 }
+                let score = score_memory_note(&hit.note, true, now);
+                note_candidates
+                    .entry(hit.note.id.clone())
+                    .and_modify(|(best, _)| {
+                        if score + 10 > *best {
+                            *best = score + 10;
+                        }
+                    })
+                    .or_insert((score, hit.note));
             }
         }
     }
-    if recalled.notes.len() < 8 {
-        if let Ok(top_notes) = ctx.store.active_memory_notes(scope, 8) {
-            for note in top_notes {
-                if recalled.notes.len() >= 10 {
-                    break;
-                }
-                if seen_note_ids.insert(note.id.clone()) {
-                    recalled.notes.push(note);
-                }
-            }
+    if let Ok(top_notes) = ctx.store.active_memory_notes(scope, 16) {
+        for note in top_notes {
+            let matched = fts_matched_note_ids.contains(&note.id);
+            let score = score_memory_note(&note, matched, now);
+            note_candidates.entry(note.id.clone()).or_insert((score, note));
+        }
+    }
+    let mut ranked_notes: Vec<(i64, MemoryNote)> = note_candidates.into_values().collect();
+    ranked_notes.sort_by(|a, b| b.0.cmp(&a.0));
+    let mut seen_note_ids = BTreeSet::new();
+    for (_, note) in ranked_notes.into_iter().take(10) {
+        if seen_note_ids.insert(note.id.clone()) {
+            recalled.notes.push(note);
         }
     }
 
-    // 3) Known playbooks matching the query (or top verified playbooks).
+    // 3) Transferable knowledge skills matching tokens or structural intent tags.
+    let mut seen_skill_ids = BTreeSet::new();
+    let mut skill_query_parts = tokens.clone();
+    for tag in &intent_tags {
+        if !skill_query_parts.contains(tag) {
+            skill_query_parts.push(tag.clone());
+        }
+    }
+    let skill_query = skill_query_parts.join(" ");
+    if !skill_query.is_empty() {
+        if let Ok(found) = ctx.store.search_knowledge_skills(&skill_query, None, 6) {
+            for sk in found {
+                if sk.verified_successes > 0 && tags_overlap_sufficient(&intent_tags, &sk.applicability_tags, &sk.domain) && seen_skill_ids.insert(sk.id.clone()) {
+                    recalled.skills.push(sk);
+                }
+            }
+        }
+    }
+    // 4) Known playbooks matching the query (or top verified playbooks).
     let mut seen_pb_ids = BTreeSet::new();
     if !query.trim().is_empty() {
         if let Ok(found) = ctx.store.search_playbooks(query, scope, 4) {
@@ -399,9 +530,17 @@ pub fn recall_context(
         }
     }
 
-    // 4) Relevant or recent episodes (bounded; exclude raw preference_signal/correction
-    //    utterances that have already been distilled into active semantic memory_notes so
-    //    superseded raw statements do not contradict updated notes in the prompt).
+    // 5) 1-hop associative graph spreading activation over `memory_links`.
+    spread_memory_graph(
+        ctx,
+        &mut recalled,
+        scope,
+        &mut seen_note_ids,
+        &mut seen_skill_ids,
+    );
+
+    // 6) Relevant or recent episodes (bounded; exclude raw preference_signal/correction
+    //    utterances already distilled into active semantic memory_notes).
     let mut seen_ep_ids = BTreeSet::new();
     let usable_episode =
         |ep: &MemoryEpisode| !matches!(ep.kind.as_str(), "preference_signal" | "correction");
@@ -427,9 +566,403 @@ pub fn recall_context(
         }
     }
 
-    // Trim cleanly if needed when callers pass a tight budget.
+    recalled.skills.retain(|s| s.verified_successes > 0 && skill_goal_matches(query, &s.abstract_pattern));
     let _ = max_chars;
     Ok(recalled)
+}
+
+/// Recall local context PLUS transferable cross-domain skills, cross-scope lessons,
+/// analogous playbooks from other environments, and graph-linked recovery patterns.
+pub fn recall_for_transfer(
+    ctx: &Context,
+    goal: &str,
+    target_domain: &str,
+    current_scope: Option<&str>,
+    max_chars: usize,
+) -> Result<RecalledMemory> {
+    let mut recalled = recall_context(ctx, goal, current_scope, max_chars)?;
+    let mut seen_skill_ids: BTreeSet<String> =
+        recalled.skills.iter().map(|s| s.id.clone()).collect();
+    let mut seen_note_ids: BTreeSet<String> = recalled
+        .notes
+        .iter()
+        .chain(recalled.transferred_notes.iter())
+        .map(|n| n.id.clone())
+        .collect();
+    let mut seen_pb_ids: BTreeSet<String> =
+        recalled.playbooks.iter().map(|p| p.id.clone()).collect();
+
+    let mut query_parts = meaningful_tokens(goal);
+    for tag in extract_intent_tags(goal) {
+        if !query_parts.contains(&tag) {
+            query_parts.push(tag);
+        }
+    }
+    let enriched = query_parts.join(" ");
+    if !enriched.is_empty() {
+        if let Ok(dom_hits) = ctx
+            .store
+            .search_knowledge_skills(&enriched, Some(target_domain), 6)
+        {
+            for sk in dom_hits {
+                if sk.verified_successes > 0 && tags_overlap_sufficient(&extract_intent_tags(goal), &sk.applicability_tags, &sk.domain) && seen_skill_ids.insert(sk.id.clone()) {
+                    recalled.skills.push(sk);
+                }
+            }
+        }
+    }
+    if let Ok(xnotes) = ctx.store.cross_scope_memory_notes(current_scope, goal, 6) {
+        for note in xnotes {
+            if seen_note_ids.insert(note.id.clone()) {
+                recalled.transferred_notes.push(note);
+            }
+        }
+    }
+
+    if let Ok(analogous) = crate::playbooks::find_analogous_playbooks(ctx, goal, current_scope, 4)
+    {
+        for pb in analogous {
+            if seen_pb_ids.insert(pb.id.clone()) {
+                recalled.transferred_playbooks.push(pb);
+            }
+        }
+    }
+
+    spread_memory_graph(
+        ctx,
+        &mut recalled,
+        current_scope,
+        &mut seen_note_ids,
+        &mut seen_skill_ids,
+    );
+    let query_tags = extract_intent_tags(goal);
+    recalled.skills.retain(|s| s.domain == target_domain && s.verified_successes > 0 && skill_goal_matches(goal, &s.abstract_pattern)
+        && tags_overlap_sufficient(&query_tags, &s.applicability_tags, &s.domain));
+    Ok(recalled)
+}
+
+fn score_memory_note(note: &MemoryNote, fts_matched: bool, now_ms: i64) -> i64 {
+    let mut score = note.salience + note.confidence / 2;
+    if fts_matched {
+        score += 45;
+    }
+    score += note.recall_count.min(10) * 3;
+    score += note.evidence_count.min(8) * 4;
+    if note.origin == "operator" || note.origin == "task_reflection" {
+        score += 8;
+    }
+    let last_touch = note.last_recalled_ms.unwrap_or(note.updated_at_ms);
+    let age_ms = now_ms.saturating_sub(last_touch);
+    if age_ms > STALE_NOTE_AGE_MS && note.recall_count == 0 {
+        let extra_days = (age_ms - STALE_NOTE_AGE_MS) / (24 * 60 * 60 * 1000);
+        score -= extra_days.clamp(0, 25);
+    }
+    score
+}
+
+fn spread_memory_graph(
+    ctx: &Context,
+    recalled: &mut RecalledMemory,
+    current_scope: Option<&str>,
+    seen_note_ids: &mut BTreeSet<String>,
+    seen_skill_ids: &mut BTreeSet<String>,
+) {
+    let mut seed_pairs: Vec<(&'static str, String)> = Vec::new();
+    for note in recalled.notes.iter().take(6) {
+        seed_pairs.push(("note", note.id.clone()));
+    }
+    for note in recalled.transferred_notes.iter().take(4) {
+        seed_pairs.push(("note", note.id.clone()));
+    }
+    for skill in recalled.skills.iter().take(4) {
+        seed_pairs.push(("skill", skill.id.clone()));
+    }
+    for pb in recalled.playbooks.iter().take(3) {
+        seed_pairs.push(("playbook", pb.id.clone()));
+    }
+
+    let mut seen_link_ids: BTreeSet<i64> =
+        recalled.related_links.iter().map(|l| l.id).collect();
+    let mut added_notes = 0usize;
+    let mut added_skills = 0usize;
+
+    for (seed_kind, seed_id) in seed_pairs {
+        let Ok(links) = ctx.store.links_for(seed_kind, &seed_id, 6) else {
+            continue;
+        };
+        for link in links {
+            if matches!(link.relation.as_str(), "contradicts" | "supersedes") {
+                continue;
+            }
+            if recalled.related_links.len() < 16 && seen_link_ids.insert(link.id) {
+                recalled.related_links.push(link.clone());
+            }
+            let (other_kind, other_id) =
+                if link.source_kind == seed_kind && link.source_id == seed_id {
+                    (link.target_kind.as_str(), link.target_id.as_str())
+                } else {
+                    (link.source_kind.as_str(), link.source_id.as_str())
+                };
+            match other_kind {
+                "note" if added_notes < 4 && !seen_note_ids.contains(other_id) => {
+                    if let Ok(Some(note)) = ctx.store.get_memory_note_by_id(other_id) {
+                        if note.status == "active" && seen_note_ids.insert(note.id.clone()) {
+                            let is_other_scope = !note.scope.is_empty()
+                                && current_scope.is_some_and(|cur| !cur.is_empty() && cur != note.scope);
+                            if is_other_scope {
+                                recalled.transferred_notes.push(note);
+                            } else {
+                                recalled.notes.push(note);
+                            }
+                            added_notes += 1;
+                        }
+                    }
+                }
+                "skill" if added_skills < 3 && !seen_skill_ids.contains(other_id) => {
+                    if let Ok(Some(skill)) = ctx.store.get_knowledge_skill(other_id) {
+                        if skill.status == "active" && skill.verified_successes > 0 && seen_skill_ids.insert(skill.id.clone()) {
+                            recalled.skills.push(skill);
+                            added_skills += 1;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+/// Distill or transfer an abstract, domain-reusable skill and link it to any
+/// failure/recovery episode so JEAN transfers experience across workspaces/apps/sites.
+#[allow(clippy::too_many_arguments)]
+pub fn record_task_reflection(
+    ctx: &Context,
+    domain: &str,
+    target_label: &str,
+    goal: &str,
+    outcome_summary: &str,
+    recovered_from: Option<&str>,
+    verification_hint: &str,
+    scope: Option<&str>,
+    task_id: Option<&str>,
+) -> Result<Option<KnowledgeSkill>> {
+    let Some(task_id) = task_id else { return Ok(None) };
+    let valid_dom = match domain {
+        "web" | "desktop_ui" | "workspace" | "cli" | "debugging" | "workflow" | "general" => domain,
+        _ => "general",
+    };
+    let clean_goal = ctx.redactor.redact(goal.trim());
+    let clean_outcome = ctx.redactor.redact(outcome_summary.trim());
+    let clean_target = ctx.redactor.redact(target_label.trim());
+    let clean_verify = ctx.redactor.redact(verification_hint.trim());
+    if goal_terms(&clean_goal).is_empty() { return Ok(None); }
+    if clean_goal.is_empty()
+        || clean_outcome.is_empty()
+        || !ctx.redactor.invalid_patterns.is_empty()
+        || clean_goal != goal.trim()
+        || clean_outcome != outcome_summary.trim()
+    {
+        return Ok(None);
+    }
+
+    let clean_pitfall = recovered_from
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|err| {
+            let red = ctx.redactor.redact(err);
+            (red == err).then(|| format!("Recover if seeing: {}", red.chars().take(180).collect::<String>()))
+        })
+        .unwrap_or_default();
+
+    let scope_marker = scope
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && ctx.redactor.redact(s) == *s)
+        .map(str::to_owned)
+        .unwrap_or_else(|| {
+            if clean_target.is_empty() {
+                valid_dom.to_owned()
+            } else {
+                format!("{valid_dom}:{}", short_topic_slug(&clean_target))
+            }
+        });
+
+    let mut intent_tags = extract_intent_tags(&format!("{clean_goal} {clean_outcome}"));
+    if !intent_tags.iter().any(|t| t == valid_dom) {
+        intent_tags.insert(0, valid_dom.to_owned());
+    }
+    let tags_csv: String = intent_tags.join(", ").chars().take(240).collect();
+
+    // Reuse an existing skill in this domain when the task shares core intent tags cleanly.
+    let existing_candidates = ctx
+        .store
+        .search_knowledge_skills(&intent_tags.join(" "), Some(valid_dom), 3)
+        .unwrap_or_default();
+    let mut slug = if let Some(hit) = existing_candidates
+        .iter()
+        .find(|sk| sk.domain == valid_dom && sk.verified_successes > 0 && skill_goal_matches(&clean_goal, &sk.abstract_pattern) && tags_overlap_sufficient(&intent_tags, &sk.applicability_tags, valid_dom))
+    {
+        hit.slug.clone()
+    } else {
+        let suffix: String = intent_tags
+            .iter()
+            .filter(|t| *t != valid_dom)
+            .take(3)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join("-");
+        // Structural tags alone collide across unrelated tasks.
+        let mut terms = goal_terms(&clean_goal);
+        terms.sort();
+        let fingerprint = terms.join(" ");
+        let hash = fingerprint.bytes().fold(0xcbf29ce484222325u64,
+            |h, b| (h ^ u64::from(b)).wrapping_mul(0x100000001b3));
+        format!("{valid_dom}-{}-{hash:016x}", if suffix.is_empty() { "task" } else { &suffix })
+            .chars().take(80).collect()
+    };
+
+    if ctx.store.get_knowledge_skill(&slug)?.is_some_and(|s| s.status != "active" || s.verified_successes == 0) {
+        slug = format!("verified-{slug}").chars().take(80).collect();
+    }
+    let title: String = if !clean_target.is_empty() {
+        format!("{valid_dom} workflow ({})", clean_target.chars().take(48).collect::<String>())
+    } else {
+        format!("{valid_dom} verified pattern")
+    };
+    let pattern = if clean_pitfall.is_empty() {
+        format!(
+            "For {valid_dom} tasks ({tags_csv}): {clean_outcome}. Re-adapt selectors/paths to the active target instead of copying previous targets."
+        )
+    } else {
+        format!(
+            "For {valid_dom} tasks ({tags_csv}): {clean_outcome}. Recovered after error ({clean_pitfall}); always adapt to current target."
+        )
+    };
+    let abstract_pattern: String = format!("Goal: {clean_goal} | {pattern}").chars().take(900).collect();
+
+    // Previously a transfer with a pitfall called two independent counter updates.
+    let Some(outcome) = ctx.store.learn_skill(&NewKnowledgeSkill {
+            id: new_id("ksk"),
+            slug: slug.clone(),
+            title: title.chars().take(120).collect(),
+            domain: valid_dom.to_owned(),
+            abstract_pattern: abstract_pattern.clone(),
+            applicability_tags: tags_csv,
+            verification_strategy: clean_verify,
+            pitfalls: clean_pitfall.clone(),
+            source_scopes: vec![scope_marker.clone()],
+            confidence: 78,
+        }, Some(task_id))? else { return Ok(None) };
+    let saved_skill = match outcome {
+        jean_store::SkillUpsertOutcome::Created(s)
+        | jean_store::SkillUpsertOutcome::Reinforced(s) => s,
+    };
+
+    // Save a redacted reflection note and link note -> skill (+ link prior failure episode if present).
+    let note_text: String = if clean_pitfall.is_empty() {
+        format!("[{valid_dom}] Verified approach ({clean_target}): {clean_outcome}")
+    } else {
+        format!("[{valid_dom}] Recovered {clean_target}: {clean_outcome} ({clean_pitfall})")
+    }
+    .chars()
+    .take(900)
+    .collect();
+    let note_req = NewMemoryNote {
+        id: new_id("mn"),
+        category: if recovered_from.is_some() {
+            "lesson".into()
+        } else {
+            "procedure".into()
+        },
+        scope: scope
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && ctx.redactor.redact(s) == *s)
+            .unwrap_or("")
+            .to_owned(),
+        topic_key: format!("reflection.{slug}").chars().take(150).collect(),
+        text: note_text,
+        confidence: saved_skill.confidence,
+        salience: if recovered_from.is_some() { 84 } else { 74 },
+        origin: "task_reflection".into(),
+    };
+    if let Ok(upserted) = ctx.store.upsert_memory_note(&note_req) {
+        let note = match upserted {
+            MemoryNoteUpsert::Created(n)
+            | MemoryNoteUpsert::Reinforced(n)
+            | MemoryNoteUpsert::Superseded { current: n, .. } => n,
+        };
+        let _ = ctx.store.add_memory_link(&NewMemoryLink {
+            source_kind: "note".into(),
+            source_id: note.id.clone(),
+            target_kind: "skill".into(),
+            target_id: saved_skill.id.clone(),
+            relation: "generalizes".into(),
+            weight: 82,
+        });
+        if recovered_from.is_some() {
+            if let Ok(recent_eps) = ctx.store.recent_episodes(scope, 12) {
+                if let Some(fail_ep) = recent_eps.iter().find(|e| {
+                    e.kind == "task_failure" && e.task_id.as_deref() == Some(task_id)
+                        && e.scope == note.scope && Some(e.summary.as_str()) == recovered_from
+                }) {
+                    let _ = ctx.store.add_memory_link(&NewMemoryLink {
+                        source_kind: "episode".into(),
+                        source_id: fail_ep.id.clone(),
+                        target_kind: "note".into(),
+                        target_id: note.id.clone(),
+                        relation: "recovered_by".into(),
+                        weight: 88,
+                    });
+                    let _ = ctx.store.add_memory_link(&NewMemoryLink {
+                        source_kind: "episode".into(),
+                        source_id: fail_ep.id.clone(),
+                        target_kind: "skill".into(),
+                        target_id: saved_skill.id.clone(),
+                        relation: "recovered_by".into(),
+                        weight: 85,
+                    });
+                }
+            }
+        }
+    }
+    Ok(Some(saved_skill))
+}
+
+fn goal_terms(goal: &str) -> Vec<String> {
+    const GENERIC: &[&str] = &[
+        "open", "visit", "navigate", "browser", "website", "page", "site", "another",
+        "new", "filter", "search", "find", "extract", "read", "list", "verify",
+        "confirm", "check", "inspect", "update", "edit", "task", "the", "and", "for",
+    ];
+    let without_urls = goal.split_whitespace()
+        .filter(|w| !w.starts_with("https://") && !w.starts_with("http://"))
+        .collect::<Vec<_>>().join(" ");
+    meaningful_tokens(&without_urls).into_iter()
+        .filter(|t| !GENERIC.contains(&t.as_str())).collect()
+}
+
+fn skill_goal_matches(goal: &str, pattern: &str) -> bool {
+    let Some(stored_goal) = pattern.strip_prefix("Goal: ").and_then(|p| p.split(" | ").next()) else { return false };
+    let a = goal_terms(goal);
+    let b = goal_terms(stored_goal);
+    let hits = a.iter().filter(|t| b.contains(t)).count();
+    let smaller = a.len().min(b.len());
+    smaller > 0 && hits * 3 >= smaller * 2 && (hits >= 2 || (a.len() == 1 && b.len() == 1))
+}
+
+fn tags_overlap_sufficient(tags: &[String], csv: &str, domain: &str) -> bool {
+    let existing: Vec<String> = csv
+        .split(',')
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if existing.is_empty() {
+        return false;
+    }
+    let hits = tags
+        .iter()
+        .filter(|t| t.as_str() != domain && existing.iter().any(|e| e == &t.to_ascii_lowercase()))
+        .count();
+    hits >= 1
 }
 
 /// Run one memory consolidation ("dream") cycle.
@@ -446,23 +979,24 @@ pub fn dream(
 ) -> Result<DreamReport> {
     let now = jean_store::now_ms();
     let clean_scope = scope.map(str::trim).unwrap_or("");
-    let last_cycle_ms = ctx
-        .store
-        .last_dream_cycle()?
-        .map(|c| c.created_at_ms)
-        .unwrap_or(0);
-
-    // Phase 1: Harvest recent settled tasks since last dream cycle into episodic memory.
-    let tasks = ctx.store.list_tasks(TaskFilter::All, 50)?;
+    // Task rows do not carry scope. Never attribute global history to a
+    // workspace just because it happened to run the next dream.
+    let tasks = if clean_scope.is_empty() {
+        ctx.store.list_tasks(TaskFilter::All, 50)?
+    } else {
+        Vec::new()
+    };
     let mut tasks_scanned = 0i64;
-    let mut task_success_groups: BTreeMap<String, Vec<(String, Option<String>)>> = BTreeMap::new();
+    let mut task_success_groups: BTreeMap<(String, Option<String>), Vec<String>> = BTreeMap::new();
     let mut task_failure_groups: BTreeMap<String, Vec<String>> = BTreeMap::new();
 
     for task in &tasks {
-        if task.updated_at_ms <= last_cycle_ms {
-            continue;
-        }
-        if !matches!(task.state, TaskState::Succeeded | TaskState::Failed) {
+        let kind = match task.state {
+            TaskState::Succeeded if task.outcome.as_deref() == Some("proven") => "task_success",
+            TaskState::Failed => "task_failure",
+            _ => continue,
+        };
+        if ctx.store.has_task_episode(&task.id, kind)? {
             continue;
         }
         tasks_scanned += 1;
@@ -491,11 +1025,6 @@ pub fn dream(
                     65,
                     Some(&task.id),
                 );
-                let norm_goal = jean_store::memory::normalize_for_comparison(&goal);
-                task_success_groups
-                    .entry(norm_goal)
-                    .or_default()
-                    .push((goal, task.tool_id.clone()));
             }
             TaskState::Failed => {
                 let summary = if detail.is_empty() {
@@ -512,14 +1041,6 @@ pub fn dream(
                     70,
                     Some(&task.id),
                 );
-                let key = task
-                    .tool_id
-                    .clone()
-                    .unwrap_or_else(|| short_topic_slug(&goal));
-                task_failure_groups
-                    .entry(key)
-                    .or_default()
-                    .push(if detail.is_empty() { goal } else { detail });
             }
             _ => {}
         }
@@ -533,6 +1054,7 @@ pub fn dream(
     let mut notes_superseded = 0i64;
     let mut updated_notes = Vec::new();
 
+    let mut seen_runs = BTreeSet::new();
     for ep in &episodes {
         if matches!(
             ep.kind.as_str(),
@@ -560,16 +1082,19 @@ pub fn dream(
                 updated_notes.push(ev.note);
             }
         }
-        if ep.kind == "task_failure" {
-            let key = if ep.tags.trim().is_empty() {
-                short_topic_slug(&ep.summary)
-            } else {
-                ep.tags.trim().to_ascii_lowercase()
-            };
-            task_failure_groups
-                .entry(key)
-                .or_default()
-                .push(ep.summary.clone());
+        if !matches!(ep.kind.as_str(), "task_failure" | "task_success") || ep.scope != clean_scope {
+            continue;
+        }
+        let Some(id) = ep.task_id.as_deref() else { continue };
+        let Some(task) = ctx.store.task(id)? else { continue };
+        if ep.kind == "task_success" && task.state == TaskState::Succeeded
+            && task.outcome.as_deref() == Some("proven") && seen_runs.insert(id) {
+            task_success_groups.entry((task.goal, task.tool_id)).or_default().push(id.to_owned());
+        } else if ep.kind == "task_failure" && task.state == TaskState::Failed && seen_runs.insert(id) {
+            let Some(detail) = task.outcome_detail.as_deref().filter(|d| goal_terms(d).len() >= 3) else { continue };
+            let tool = task.tool_id.as_deref().unwrap_or("task");
+            let key = format!("{tool}: {}", jean_store::memory::normalize_for_comparison(detail));
+            task_failure_groups.entry(key).or_default().push(ep.summary.clone());
         }
     }
 
@@ -613,43 +1138,39 @@ pub fn dream(
         }
     }
 
-    // Phase 3: Promote repeated verified task patterns into Known Playbooks.
-    let mut playbooks_promoted = 0i64;
-    let mut promoted_playbooks = Vec::new();
-    for (_norm, items) in &task_success_groups {
-        if playbooks_promoted >= TIGHTEN_WRITES as i64 {
-            break;
-        }
+    // Phase 3: Recovery is recorded by the executor with same-run evidence.
+    // Similar words, nearby timestamps and shared tags do not establish causality.
+    let playbooks_promoted = 0i64;
+    let promoted_playbooks = Vec::new();
+    let mut updated_skills: Vec<KnowledgeSkill> = Vec::new();
+    let links_created: usize = 0;
+
+    for ((goal, tool_id), items) in &task_success_groups {
         if items.len() < 2 {
             continue;
         }
-        let (goal, tool_id) = &items[0];
-        if let Some(tool_id) = tool_id.as_deref() {
-            if ctx.tools.get(tool_id).is_some() {
-                let pb_name = short_topic_slug(goal);
-                if ctx.store.get_playbook(&pb_name)?.is_none() {
-                    let steps = vec![crate::playbooks::PlaybookStep::RunCommand {
-                        tool: tool_id.to_owned(),
-                        args: Vec::new(),
-                    }];
-                    if let Ok(saved) = crate::playbooks::save_typed_playbook(
-                        ctx,
-                        &pb_name,
-                        goal,
-                        &format!("Promoted from {} verified runs: {goal}", items.len()),
-                        &[goal.clone()],
-                        scope,
-                        &[],
-                        &steps,
-                        "dream_promoted",
-                    ) {
-                        playbooks_promoted += 1;
-                        promoted_playbooks.push(saved.name);
-                    }
-                }
-            }
+
+        let domain = infer_domain_from_tags(tool_id.as_deref().unwrap_or(""), goal);
+        for id in items {
+        if let Some(sk) = record_task_reflection(
+            ctx,
+            domain,
+            tool_id.as_deref().unwrap_or("task"),
+            goal,
+            &ctx.store.task(id)?.and_then(|t| t.outcome_detail).unwrap_or_else(|| goal.clone()),
+            None,
+            "verify post-run output matches declared expectation",
+            scope,
+            Some(id),
+        )? {
+            updated_skills.retain(|s| s.id != sk.id);
+            updated_skills.push(sk);
+        }
         }
     }
+
+    // Keep original scoped notes intact. Transfer is a read-time operation.
+    // Similar text alone must never supersede a distinct fact.
 
     // Phase 4: Optional model-assisted deep dreaming (read-only JSON synthesis).
     let mut mode = "deterministic".to_owned();
@@ -659,68 +1180,68 @@ pub fn dream(
             if let Ok(Some(deep)) = run_deep_dream_model(ctx, model, scope, &episodes, cancel) {
                 mode = "model_assisted".to_owned();
                 model_summary = deep.summary;
-                for proposal in deep.notes.into_iter().take(8) {
-                    let redacted_text = ctx.redactor.redact(proposal.text.trim());
-                    if redacted_text.is_empty() || redacted_text != proposal.text.trim() {
+                // Durable notes are extracted from original episodes above.
+                // Model proposals have no independent evidence for changing them.
+                for deep_skill in deep.skills.into_iter().take(6) {
+                    let red_pattern = ctx.redactor.redact(deep_skill.abstract_pattern.trim());
+                    let red_title = ctx.redactor.redact(deep_skill.title.trim());
+                    if red_pattern.is_empty()
+                        || red_title.is_empty()
+                        || red_pattern != deep_skill.abstract_pattern.trim()
+                        || red_title != deep_skill.title.trim()
+                    {
                         continue;
                     }
-                    let note = NewMemoryNote {
-                        id: new_id("mn"),
-                        category: normalize_category(&proposal.category).to_owned(),
-                        scope: clean_scope.to_owned(),
-                        topic_key: short_topic_slug(&proposal.topic_key),
-                        text: redacted_text,
-                        confidence: proposal.confidence.clamp(50, 95),
-                        salience: proposal.salience.clamp(40, 95),
-                        origin: "dream_consolidation".into(),
+                    let dom = match deep_skill.domain.trim() {
+                        "web" | "desktop_ui" | "workspace" | "cli" | "debugging" | "workflow"
+                        | "general" => deep_skill.domain.trim().to_owned(),
+                        _ => "general".to_owned(),
                     };
-                    if let Ok(res) = ctx.store.upsert_memory_note(&note) {
-                        match res {
-                            MemoryNoteUpsert::Created(n) => {
-                                notes_created += 1;
-                                updated_notes.push(n);
-                            }
-                            MemoryNoteUpsert::Reinforced(n) => {
-                                notes_updated += 1;
-                                updated_notes.push(n);
-                            }
-                            MemoryNoteUpsert::Superseded { current, .. } => {
-                                notes_created += 1;
-                                notes_superseded += 1;
-                                updated_notes.push(current);
-                            }
-                        }
-                    }
-                }
-                for sup in deep.supersede.into_iter().take(6) {
-                    let redacted_text = ctx.redactor.redact(sup.replacement_text.trim());
-                    if redacted_text.is_empty() || redacted_text != sup.replacement_text.trim() {
-                        continue;
-                    }
-                    let new_note_id = new_id("mn");
-                    let note = NewMemoryNote {
-                        id: new_note_id.clone(),
-                        category: normalize_category(&sup.category).to_owned(),
-                        scope: clean_scope.to_owned(),
-                        topic_key: short_topic_slug(&sup.topic_key),
-                        text: redacted_text,
-                        confidence: 88,
-                        salience: 80,
-                        origin: "dream_consolidation".into(),
+                    let slug = if deep_skill.slug.trim().is_empty() {
+                        short_topic_slug(&red_title)
+                    } else {
+                        short_topic_slug(&deep_skill.slug)
                     };
-                    if let Ok(res) = ctx.store.upsert_memory_note(&note) {
-                        let current = match res {
-                            MemoryNoteUpsert::Created(n)
-                            | MemoryNoteUpsert::Reinforced(n)
-                            | MemoryNoteUpsert::Superseded { current: n, .. } => n,
+                    if let Ok(Some(outcome)) = ctx.store.learn_skill(&NewKnowledgeSkill {
+                        id: new_id("ksk"),
+                        slug,
+                        title: red_title.chars().take(120).collect(),
+                        domain: dom,
+                        abstract_pattern: red_pattern.chars().take(900).collect(),
+                        applicability_tags: ctx
+                            .redactor
+                            .redact(&deep_skill.applicability_tags)
+                            .chars()
+                            .take(240)
+                            .collect(),
+                        verification_strategy: ctx
+                            .redactor
+                            .redact(&deep_skill.verification_strategy)
+                            .chars()
+                            .take(450)
+                            .collect(),
+                        pitfalls: ctx
+                            .redactor
+                            .redact(&deep_skill.pitfalls)
+                            .chars()
+                            .take(550)
+                            .collect(),
+                        source_scopes: clean_scope
+                            .is_empty()
+                            .then(Vec::new)
+                            .unwrap_or_else(|| vec![clean_scope.to_owned()]),
+                        confidence: deep_skill.confidence.clamp(0, 50),
+                    }, None) {
+                        let sk = match outcome {
+                            jean_store::SkillUpsertOutcome::Created(s)
+                            | jean_store::SkillUpsertOutcome::Reinforced(s) => s,
                         };
-                        if ctx.store.supersede_memory_note(&sup.old_id, &current.id)? {
-                            notes_superseded += 1;
+                        if !updated_skills.iter().any(|s| s.id == sk.id) {
+                            updated_skills.push(sk);
                         }
-                        notes_created += 1;
-                        updated_notes.push(current);
                     }
                 }
+
             }
         }
     }
@@ -741,14 +1262,7 @@ pub fn dream(
         }
     }
 
-    let tightened = tighten_flows(
-        ctx,
-        if clean_scope.is_empty() {
-            None
-        } else {
-            Some(clean_scope)
-        },
-    )?;
+    let tightened = 0;
 
     let summary = if !model_summary.trim().is_empty()
         && ctx.redactor.redact(model_summary.trim()) == model_summary.trim()
@@ -756,7 +1270,8 @@ pub fn dream(
         model_summary.trim().chars().take(500).collect()
     } else {
         format!(
-            "Dream cycle ({mode}): scanned {episodes_scanned} episode(s) and {tasks_scanned} task(s); created {notes_created}, reinforced {notes_updated}, superseded {notes_superseded}, archived {notes_archived} note(s); promoted {playbooks_promoted} playbook(s); tightened {tightened} flow(s)."
+            "Dream cycle ({mode}): scanned {episodes_scanned} episode(s) and {tasks_scanned} task(s); created {notes_created}, reinforced {notes_updated}, superseded {notes_superseded}, archived {notes_archived} note(s); promoted {playbooks_promoted} playbook(s); tightened {tightened} flow(s); distilled {} skill(s) and {links_created} graph link(s).",
+            updated_skills.len()
         )
     };
 
@@ -780,106 +1295,42 @@ pub fn dream(
         cycle,
         updated_notes,
         promoted_playbooks,
+        updated_skills,
+        links_created,
     })
 }
 
-/// Drop a few duplicate dream-promoted flows, then stop.
-///
-/// One pass reads at most [`TIGHTEN_SCAN`] playbooks and forgets at most
-/// [`TIGHTEN_WRITES`]. A taught playbook is kept. No model is called.
-fn tighten_flows(ctx: &Context, scope: Option<&str>) -> Result<i64> {
-    let playbooks = ctx.store.list_playbooks(scope, TIGHTEN_SCAN)?;
-    let mut groups: BTreeMap<String, Vec<PlaybookRecord>> = BTreeMap::new();
-    for playbook in playbooks {
-        let Ok(steps) = crate::playbooks::parse_steps(&playbook) else {
-            continue;
-        };
-        let Some(tool) = single_empty_command(&steps) else {
-            continue;
-        };
-        groups.entry(tool).or_default().push(playbook);
-    }
-    let mut removed = 0i64;
-    for group in groups.values() {
-        if group.len() < 2 {
-            continue;
-        }
-        let keeper = group
-            .iter()
-            .min_by_key(|playbook| keeper_rank(playbook))
-            .expect("group is non-empty");
-        for playbook in group {
-            if removed >= TIGHTEN_WRITES as i64 {
-                return Ok(removed);
-            }
-            if playbook.id == keeper.id || playbook.source != "dream_promoted" {
-                continue;
-            }
-            if ctx.store.forget_playbook(&playbook.name)?.is_some() {
-                removed += 1;
-            }
-        }
-    }
-    Ok(removed)
-}
-
-fn single_empty_command(steps: &[crate::playbooks::PlaybookStep]) -> Option<String> {
-    match steps {
-        [crate::playbooks::PlaybookStep::RunCommand { tool, args }] if args.is_empty() => {
-            Some(tool.clone())
-        }
-        _ => None,
-    }
-}
-
-fn keeper_rank(playbook: &PlaybookRecord) -> (u8, u8, String) {
-    let taught = u8::from(playbook.source == "dream_promoted");
-    let noisy = u8::from(playbook.name.starts_with("playbook-step"));
-    (taught, noisy, playbook.name.clone())
+fn default_domain() -> String {
+    "general".to_owned()
 }
 
 #[derive(Deserialize)]
 struct DeepDreamProposal {
     #[serde(default)]
-    notes: Vec<DeepDreamNote>,
-    #[serde(default)]
-    supersede: Vec<DeepDreamSupersede>,
+    skills: Vec<DeepDreamSkill>,
     #[serde(default)]
     summary: String,
 }
 
 #[derive(Deserialize)]
-struct DeepDreamNote {
-    #[serde(default = "default_category")]
-    category: String,
+struct DeepDreamSkill {
     #[serde(default)]
-    topic_key: String,
-    text: String,
+    slug: String,
+    title: String,
+    #[serde(default = "default_domain")]
+    domain: String,
+    abstract_pattern: String,
+    #[serde(default)]
+    applicability_tags: String,
+    #[serde(default)]
+    verification_strategy: String,
+    #[serde(default)]
+    pitfalls: String,
     #[serde(default = "default_confidence")]
     confidence: i64,
-    #[serde(default = "default_salience")]
-    salience: i64,
 }
 
-#[derive(Deserialize)]
-struct DeepDreamSupersede {
-    old_id: String,
-    replacement_text: String,
-    #[serde(default)]
-    topic_key: String,
-    #[serde(default = "default_category")]
-    category: String,
-}
-
-fn default_category() -> String {
-    "lesson".to_owned()
-}
-fn default_confidence() -> i64 {
-    80
-}
-fn default_salience() -> i64 {
-    70
-}
+fn default_confidence() -> i64 { 80 }
 
 fn run_deep_dream_model(
     ctx: &Context,
@@ -907,10 +1358,11 @@ fn run_deep_dream_model(
         })
         .collect();
 
-    let system = "You are JEAN's offline memory consolidation ('dreaming') analyzer. \
-Return ONLY one JSON object: \
-{\"notes\":[{\"category\":\"preference|project|person|lesson|procedure|environment|summary\",\"topic_key\":\"short.key\",\"text\":\"concise durable memory\",\"confidence\":85,\"salience\":75}],\"supersede\":[{\"old_id\":\"mn-...\",\"replacement_text\":\"updated memory\",\"topic_key\":\"short.key\",\"category\":\"preference\"}],\"summary\":\"one sentence summary\"}. \
-Rules: never store passwords, keys, tokens, or secrets; merge duplicates; supersede outdated notes when newer episodes contradict them; keep notes concise and factual; return empty arrays if nothing durable was learned.";
+    let system = "You are JEAN's offline memory consolidation analyzer. Return only JSON \
+with skills and summary. Each skill has slug, title, domain, abstract_pattern, \
+applicability_tags, verification_strategy, pitfalls and confidence. Propose reusable \
+strategies for review. Return an empty skills array when evidence is insufficient. \
+Never include credentials or private identifiers. Proposed skills remain unverified.";
 
     let user = format!(
         "Existing active notes:\n{}\n\nNew episodes to consolidate:\n{}",
@@ -971,6 +1423,27 @@ fn extract_candidates(text: &str, is_correction: bool) -> Vec<ExtractedCandidate
     }
     let lower = trimmed.to_ascii_lowercase();
 
+    // 0) Explicit "remember that ..." / "note that ..." conversational capture
+    for prefix in ["remember that ", "please remember that ", "note that ", "keep in mind that "] {
+        if let Some(rest) = strip_ci_prefix(trimmed, &lower, prefix) {
+            let nested = extract_candidates(rest, is_correction);
+            if !nested.is_empty() {
+                return nested;
+            }
+            let cleaned = clean_clause(rest);
+            if cleaned.chars().count() >= 8 && cleaned.chars().count() <= 240 {
+                out.push(ExtractedCandidate {
+                    category: "fact",
+                    topic_key: format!("fact.{}", short_topic_slug(&cleaned)),
+                    text: cleaned,
+                    confidence: 88,
+                    salience: 80,
+                });
+                return out;
+            }
+        }
+    }
+
     // 1) Operator identity / name
     for prefix in ["my name is ", "call me "] {
         if let Some(val) = strip_ci_prefix(trimmed, &lower, prefix) {
@@ -988,75 +1461,91 @@ fn extract_candidates(text: &str, is_correction: bool) -> Vec<ExtractedCandidate
         }
     }
 
+    // 1b) Workflow / project / platform rules ("when i ask for <X>, <Y>", "for <X> projects, <Y>")
+    for prefix in ["when i ask for ", "whenever i ask for ", "when i say "] {
+        if let Some(rest) = strip_ci_prefix(trimmed, &lower, prefix) {
+            if let Some((trigger, action)) = rest.split_once(',') {
+                let trig = clean_clause(trigger);
+                let act = clean_clause(action);
+                if !trig.is_empty() && act.chars().count() >= 5 {
+                    out.push(ExtractedCandidate {
+                        category: "procedure",
+                        topic_key: format!("workflow.{}", short_topic_slug(&trig)),
+                        text: format!("When asked for {trig}: {act}"),
+                        confidence: 88,
+                        salience: 82,
+                    });
+                    return out;
+                }
+            }
+        }
+    }
+    if lower.starts_with("for ") {
+        if let Some((scope_part, rule_part)) = trimmed[4..].split_once(',') {
+            let scope_clean = clean_clause(scope_part);
+            let rule_clean = clean_clause(rule_part);
+            if (scope_clean.to_ascii_lowercase().contains("project")
+                || scope_clean.to_ascii_lowercase().contains("workspace")
+                || scope_clean.to_ascii_lowercase().contains("task"))
+                && rule_clean.chars().count() >= 5
+            {
+                out.push(ExtractedCandidate {
+                    category: "procedure",
+                    topic_key: format!("workflow.{}", short_topic_slug(&scope_clean)),
+                    text: format!("For {scope_clean}: {rule_clean}"),
+                    confidence: 88,
+                    salience: 82,
+                });
+                return out;
+            }
+        }
+    }
+    if lower.starts_with("in ") {
+        if let Some((target_part, rule_part)) = trimmed[3..].split_once(',') {
+            let target_clean = clean_clause(target_part);
+            let rule_clean = clean_clause(rule_part);
+            let rule_lower = rule_clean.to_ascii_lowercase();
+            let looks_like_rule = [
+                "always ", "never ", "prefer ", "avoid ", "remember ", "make sure ",
+                "wait for ", "check ",
+            ]
+            .iter()
+            .any(|p| rule_lower.starts_with(p));
+            if looks_like_rule
+                && target_clean.chars().count() >= 2
+                && target_clean.chars().count() <= 45
+                && !target_clean.contains(['/', '\\'])
+            {
+                out.push(ExtractedCandidate {
+                    category: "procedure",
+                    topic_key: format!("platform.{}", short_topic_slug(&target_clean)),
+                    text: format!("In {target_clean}: {rule_clean}"),
+                    confidence: 86,
+                    salience: 78,
+                });
+                return out;
+            }
+        }
+    }
+
     // 2) Explicit slot assignments ("my <slot> is <val>")
     for (prefix, category, topic_key, label) in [
-        (
-            "my favorite editor is ",
-            "preference",
-            "preference.editor",
-            "Operator prefers editor",
-        ),
-        (
-            "my default editor is ",
-            "preference",
-            "preference.editor",
-            "Operator prefers editor",
-        ),
-        (
-            "my editor is ",
-            "preference",
-            "preference.editor",
-            "Operator prefers editor",
-        ),
-        (
-            "my ide is ",
-            "preference",
-            "preference.editor",
-            "Operator prefers IDE",
-        ),
-        (
-            "my default browser is ",
-            "preference",
-            "preference.browser",
-            "Operator prefers browser",
-        ),
-        (
-            "my browser is ",
-            "preference",
-            "preference.browser",
-            "Operator prefers browser",
-        ),
-        (
-            "my timezone is ",
-            "person",
-            "user.timezone",
-            "Operator timezone is",
-        ),
+        ("my favorite editor is ", "preference", "preference.editor", "Operator prefers editor"),
+        ("my default editor is ", "preference", "preference.editor", "Operator prefers editor"),
+        ("my editor is ", "preference", "preference.editor", "Operator prefers editor"),
+        ("my ide is ", "preference", "preference.editor", "Operator prefers IDE"),
+        ("my default browser is ", "preference", "preference.browser", "Operator prefers browser"),
+        ("my browser is ", "preference", "preference.browser", "Operator prefers browser"),
+        ("my shell is ", "environment", "environment.shell", "Operator shell is"),
+        ("my role is ", "person", "user.role", "Operator role is"),
+        ("my timezone is ", "person", "user.timezone", "Operator timezone is"),
         ("i live in ", "person", "user.location", "Operator lives in"),
-        (
-            "my workspace is ",
-            "project",
-            "project.workspace",
-            "Operator primary workspace is",
-        ),
-        (
-            "my main project is ",
-            "project",
-            "project.primary",
-            "Operator primary project is",
-        ),
-        (
-            "my project uses ",
-            "project",
-            "project.stack",
-            "Operator project uses",
-        ),
-        (
-            "i work on ",
-            "project",
-            "project.primary",
-            "Operator works on",
-        ),
+        ("my workspace is ", "project", "project.workspace", "Operator primary workspace is"),
+        ("my main project is ", "project", "project.primary", "Operator primary project is"),
+        ("my project uses ", "project", "project.stack", "Operator project uses"),
+        ("i work on ", "project", "project.primary", "Operator works on"),
+        ("i'm working on ", "project", "project.primary", "Operator works on"),
+        ("i am working on ", "project", "project.primary", "Operator works on"),
     ] {
         if let Some(val) = strip_ci_prefix(trimmed, &lower, prefix) {
             let val = clean_clause(val);
@@ -1189,16 +1678,43 @@ fn infer_preference_topic(text: &str) -> String {
     format!("preference.{}", short_topic_slug(text))
 }
 
-fn normalize_category(cat: &str) -> &'static str {
-    match cat.trim().to_ascii_lowercase().as_str() {
-        "preference" => "preference",
-        "project" => "project",
-        "person" => "person",
-        "lesson" => "lesson",
-        "procedure" => "procedure",
-        "environment" => "environment",
-        "summary" => "summary",
-        _ => "fact",
+pub(crate) fn extract_intent_tags(query: &str) -> Vec<String> {
+    let lower = query.to_ascii_lowercase();
+    let table: &[(&str, &[&str])] = &[
+        ("web", &["http://", "https://", "browser", "website", "webpage", "page", "site", "url", "dom", "bing", "youtube"]),
+        ("desktop_ui", &["window", "button", "dialog", "menu", "app", "uia", "notepad", "calculator", "spotify", "settings"]),
+        ("workspace", &["workspace", "file", "folder", "directory", "readme", "json", "csv", "toml", "edit", "create"]),
+        ("cli", &["command", "terminal", "cargo", "git", "powershell", "script", "build", "test", "status"]),
+        ("search", &["search", "find", "lookup", "look up", "locate", "filter", "query"]),
+        ("edit", &["edit", "update", "replace", "modify", "change", "write", "fix", "patch"]),
+        ("verify", &["verify", "check", "confirm", "prove", "read back", "validate"]),
+        ("media", &["play", "video", "watch", "audio", "pause", "mute", "youtube"]),
+        ("debug", &["error", "fail", "bug", "recover", "retry", "broken", "crash", "fix"]),
+        ("form", &["fill", "type", "input", "submit", "login", "form", "select"]),
+        ("navigate", &["open", "visit", "navigate", "go to", "switch"]),
+        ("extract", &["read", "extract", "summarize", "summary", "list", "inspect"]),
+    ];
+    let mut out = Vec::new();
+    for (tag, kws) in table {
+        if kws.iter().any(|k| lower.contains(k)) {
+            out.push((*tag).to_owned());
+        }
+    }
+    out
+}
+
+fn infer_domain_from_tags(tags: &str, summary: &str) -> &'static str {
+    let combined = format!("{tags} {summary}").to_ascii_lowercase();
+    if combined.contains("web") || combined.contains("browser") || combined.contains("http") || combined.contains("youtube") || combined.contains("bing") {
+        "web"
+    } else if combined.contains("desktop") || combined.contains("uia") || combined.contains("window") {
+        "desktop_ui"
+    } else if combined.contains("workspace") || combined.contains("file") {
+        "workspace"
+    } else if combined.contains("git") || combined.contains("cargo") || combined.contains("cli") || combined.contains("remote") {
+        "cli"
+    } else {
+        "general"
     }
 }
 
@@ -1366,6 +1882,15 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    fn verified_run(ctx: &Context, id: &str, goal: &str) {
+        let task = TaskRecord::new(id.into(), goal.into(), Some("web".into()), "{}".into());
+        ctx.store.insert_task(&task).unwrap();
+        for state in [TaskState::Running, TaskState::Verifying, TaskState::Succeeded] {
+            ctx.store.transition(id, state, None).unwrap();
+        }
+        ctx.store.set_outcome(id, "proven", "checked against live result").unwrap();
+    }
+
     #[test]
     fn offline_and_deep_dreaming_consolidate_episodes_lessons_and_playbooks() {
         let (ctx, dir) = temp_ctx("dream-cycle");
@@ -1426,7 +1951,7 @@ mod tests {
             &ctx,
             "conversation",
             None,
-            "Please call me Rashen instead and remember I work in Rust",
+            "Actually, my name is Rashen",
             "chat",
             80,
             None,
@@ -1455,9 +1980,7 @@ mod tests {
 
         let active_after = ctx.store.active_memory_notes(None, 20).unwrap();
         assert!(active_after.iter().any(|n| n.text.contains("Rashen")));
-        assert!(active_after
-            .iter()
-            .any(|n| n.text.contains("Primary language is Rust")));
+        assert!(!active_after.iter().any(|n| n.text.contains("Primary language is Rust")));
         assert!(!active_after
             .iter()
             .any(|n| n.text.contains("MUSTBEREJECTED")));
@@ -1466,39 +1989,179 @@ mod tests {
     }
 
     #[test]
-    fn an_idle_pass_drops_a_few_duplicate_flows_and_stops() {
-        let (ctx, dir) = temp_ctx("tighten");
-        let step = vec![crate::playbooks::PlaybookStep::RunCommand {
-            tool: "windows.version".into(),
-            args: vec![],
-        }];
-        for index in 0..6 {
-            crate::playbooks::save_typed_playbook(
-                &ctx,
-                &format!("flow-{index}"),
-                "show the windows version",
-                "duplicate flow",
-                &["show the windows version".into()],
-                None,
-                &[],
-                &step,
-                "dream_promoted",
-            )
-            .unwrap();
+    fn dreaming_learns_from_verified_runs_without_false_recovery_or_repeat_credit() {
+        let (ctx, dir) = temp_ctx("learning-benchmark");
+        observe_episode(&ctx, "task_failure", None, "Calendar synchronization failed", "manual", 70, None).unwrap();
+        observe_episode(&ctx, "task_success", None, "Opened calculator", "manual", 70, None).unwrap();
+        observe_episode(&ctx, "conversation", None, "My editor is VS Code", "chat", 70, None).unwrap();
+        observe_episode(&ctx, "correction", None, "Actually, my editor is Cursor", "chat", 85, None).unwrap();
+        for id in ["benchmark-a", "benchmark-b"] {
+            verified_run(&ctx, id, "Filter dynamic product catalog and extract rows");
         }
-        let started = std::time::Instant::now();
-        let removed = tighten_flows(&ctx, None).unwrap();
-        let elapsed = started.elapsed();
-        assert_eq!(removed, TIGHTEN_WRITES as i64);
-        assert!(
-            elapsed.as_millis() < 1000,
-            "one idle pass stayed under a second: {elapsed:?}"
-        );
-        assert_eq!(ctx.store.list_playbooks(None, 20).unwrap().len(), 3);
+        let before = ctx.store.active_memory_notes(None, 30).unwrap();
+        assert!(before.is_empty());
+        let query = "Filter dynamic product catalog and extract rows on another website";
+        assert!(recall_for_transfer(&ctx, query, "web", Some("new-workspace"), 1800).unwrap().skills.is_empty());
+        let first = dream(&ctx, None, None, &AtomicBool::new(false)).unwrap();
+        let notes = ctx.store.active_memory_notes(None, 50).unwrap();
+        assert!(notes.iter().any(|n| n.text.contains("Cursor")));
+        assert!(!notes.iter().any(|n| n.text.contains("VS Code") || n.text.contains("Recovery pattern")));
+        let recalled = recall_for_transfer(&ctx, query, "web", Some("new-workspace"), 1800).unwrap();
+        assert_eq!(recalled.skills.len(), 1);
+        let learned = recalled.skills[0].clone();
+        assert_eq!(learned.verified_successes, 2);
+        assert!(first.updated_skills.iter().any(|s| s.id == learned.id));
+        assert!(record_task_reflection(&ctx, "web", "catalog", "Filter dynamic product catalog and extract rows",
+            "replayed", None, "checked", None, Some("benchmark-a")).unwrap().is_none());
+        assert!(!skill_goal_matches("Filter weather alerts and extract dates", &learned.abstract_pattern));
+        for _ in 0..10 {
+            dream(&ctx, None, None, &AtomicBool::new(false)).unwrap();
+        }
+        let after = ctx.store.get_knowledge_skill(&learned.id).unwrap().unwrap();
+        assert_eq!(after.verified_successes, 2);
+        assert_eq!(after.confidence, learned.confidence);
+        assert_eq!(after.transfer_count, learned.transfer_count);
+        assert!(recall_for_transfer(&ctx, "Open calculator", "desktop_ui", Some("new-workspace"), 1800).unwrap().skills.is_empty());
+        assert!(record_task_reflection(&ctx, "web", "other", "Unrelated task", "claim", None, "check", None, Some("missing")).unwrap().is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
-        assert_eq!(tighten_flows(&ctx, None).unwrap(), 2);
-        assert_eq!(ctx.store.list_playbooks(None, 20).unwrap().len(), 1);
-        assert_eq!(tighten_flows(&ctx, None).unwrap(), 0);
+    #[test]
+    fn cross_scope_transfer_graph_activation_and_multi_stage_dream_work_end_to_end() {
+        let (ctx, dir) = temp_ctx("transfer-graph");
+
+        // 1) Broadened natural preference/workflow capture
+        let wf = extract_and_update_from_utterance(
+            &ctx,
+            None,
+            "When I ask for rust checks, always run dev wrapper tests first",
+        )
+        .unwrap();
+        assert_eq!(wf.len(), 1);
+        assert_eq!(wf[0].note.category, "procedure");
+
+        // 2) Record a failure in Workspace Alpha followed by a verified recovery reflection
+        observe_episode(
+            &ctx,
+            "task_failure",
+            Some(r"C:\work\alpha"),
+            "Locate input box failed in dynamic filter table view",
+            "web,filter",
+            80,
+            None,
+        )
+        .unwrap();
+        for id in ["t-alpha-1", "t-beta-1"] {
+            verified_run(&ctx, id, "Filter product catalog");
+        }
+        let skill = record_task_reflection(
+            &ctx,
+            "web",
+            "site-alpha.test",
+            "Filter dynamic product catalog and extract item count",
+            "Observed DOM inputs, filled #filter box, clicked Search, read updated table text",
+            Some("initial generic #search selector missing"),
+            "confirm #results table changed",
+            Some(r"C:\work\alpha"),
+            Some("t-alpha-1"),
+        )
+        .unwrap()
+        .expect("reflection must create a reusable knowledge skill");
+        assert_eq!(skill.domain, "web");
+        assert!(skill.pitfalls.contains("#search selector missing"));
+
+        // 3) Recall in a brand-new Workspace Beta & different site: must surface transferable skill + lesson + graph link
+        let recalled = recall_for_transfer(
+            &ctx,
+            "Open https://site-beta.test/items, filter product catalog and extract rows",
+            "web",
+            Some(r"C:\work\beta"),
+            1800,
+        )
+        .unwrap();
+        assert!(
+            recalled.skills.iter().any(|s| s.id == skill.id),
+            "expected transferable skill from site-alpha in site-beta recall: {:?}",
+            recalled.skills
+        );
+        assert!(
+            !recalled.transferred_notes.is_empty(),
+            "expected cross-scope lesson note in transfer recall"
+        );
+        assert!(
+            !recalled.related_links.is_empty(),
+            "expected 1-hop associative memory_links activation"
+        );
+        let prompt_block = recalled.render_transfer_prompt_block(1800);
+        assert!(prompt_block.contains("TRANSFERRED KNOWLEDGE HINTS"));
+
+        // 4) Record a second transfer of the same pattern in site-beta & verify transfer_count increments
+        let transferred_skill = record_task_reflection(
+            &ctx,
+            "web",
+            "site-beta.test",
+            "Filter product catalog on site-beta",
+            "Filled visible filter field and verified results",
+            None,
+            "verified results count updated",
+            Some(r"C:\work\beta"),
+            Some("t-beta-1"),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(transferred_skill.id, skill.id);
+        assert!(transferred_skill.transfer_count >= 1);
+
+        assert_eq!(transferred_skill.verified_successes, 2);
+        // 5) Deep proposals are unverified suggestions.
+        let deep_model = FakeDreamModel {
+            reply: Mutex::new(Some(
+                serde_json::json!({
+                    "notes": [],
+                    "supersede": [],
+                    "skills": [
+                        {
+                            "slug": "adaptive-web-form-probe",
+                            "title": "Observe DOM before selecting form controls",
+                            "domain": "web",
+                            "abstract_pattern": "Inspect live input/button selectors on unfamiliar sites before typing or clicking.",
+                            "applicability_tags": "web,form,search,filter",
+                            "verification_strategy": "Re-read changed output container and screenshot",
+                            "pitfalls": "Do not assume identical CSS IDs across websites",
+                            "confidence": 88
+                        }
+                    ],
+                    "links": [
+                        {
+                            "source_kind": "skill",
+                            "source_id": "adaptive-web-form-probe",
+                            "relation": "supports",
+                            "target_kind": "skill",
+                            "target_id": skill.id,
+                            "weight": 85
+                        }
+                    ],
+                    "summary": "Synthesized adaptive DOM form probing skill and cross-linked prior recovery."
+                })
+                .to_string(),
+            )),
+        };
+        observe_episode(
+            &ctx,
+            "task_success",
+            Some(r"C:\work\beta"),
+            "Completed dynamic filter table task in site-beta",
+            "web,filter",
+            80,
+            None,
+        )
+        .unwrap();
+        let report = dream(&ctx, Some(&deep_model), None, &AtomicBool::new(false)).unwrap();
+        assert!(!report.updated_skills.is_empty());
+        // Model-proposed links are not verified evidence.
+        let proposal = ctx.store.get_knowledge_skill("adaptive-web-form-probe").unwrap().unwrap();
+        assert_eq!(proposal.verified_successes, 0);
+        assert!(proposal.confidence <= 50);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

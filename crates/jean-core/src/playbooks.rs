@@ -81,6 +81,10 @@ pub enum PlaybookStep {
         #[serde(default)]
         video_query: Option<String>,
     },
+    BrowserGoal {
+        url: String,
+        goal: String,
+    },
     OpenUrl {
         url: String,
     },
@@ -273,6 +277,10 @@ pub fn bind_steps(
                 verify_video,
                 video_query: video_query.map(|q| subst(&q)),
             },
+            PlaybookStep::BrowserGoal { url, goal } => PlaybookStep::BrowserGoal {
+                url: subst(&url),
+                goal: subst(&goal),
+            },
             PlaybookStep::OpenUrl { url } => PlaybookStep::OpenUrl { url: subst(&url) },
             PlaybookStep::Clock { scope } => PlaybookStep::Clock { scope },
             PlaybookStep::Gmail => PlaybookStep::Gmail,
@@ -321,6 +329,7 @@ pub fn match_known_task(
     // 2) Exact and parameterized trigger matching across playbooks in scope.
     let all = ctx.store.list_playbooks(scope, 100)?;
     for record in &all {
+        if record.source != "taught" && record.verified_successes == 0 { continue; }
         for trigger in parse_triggers(record) {
             let norm_trigger = normalize_utterance(&trigger);
             if norm_trigger.is_empty() {
@@ -401,6 +410,11 @@ pub fn learn_from_verified_task(
     task_id: Option<&str>,
     duration_ms: i64,
 ) -> Result<Option<PlaybookRecord>> {
+    let Some(id) = task_id else { return Ok(None) };
+    if !ctx.store.task(id)?.is_some_and(|t| t.state == jean_protocol::TaskState::Succeeded
+        && t.outcome.as_deref() == Some("proven")) || ctx.store.has_playbook_evidence(id)? {
+        return Ok(None);
+    }
     let trimmed = goal.trim();
     if trimmed.is_empty() || steps.is_empty() || steps.len() > MAX_PLAYBOOK_STEPS {
         return Ok(None);
@@ -444,7 +458,112 @@ pub fn learn_from_verified_task(
         duration_ms,
         "captured after independent verification",
     )?;
+    // Link this procedural playbook into the transferable KnowledgeSkill graph.
+    let (domain, target_label, verify_hint) = infer_playbook_skill_meta(steps);
+    let _ = crate::dream::record_task_reflection(
+        ctx,
+        domain,
+        &target_label,
+        trimmed,
+        &saved.description,
+        None,
+        verify_hint,
+        scope,
+        task_id,
+    );
     Ok(Some(saved))
+}
+
+/// Find structurally similar verified playbooks across all scopes so JEAN can adapt
+/// known procedures to a new workspace, app, or website.
+pub fn find_analogous_playbooks(
+    ctx: &Context,
+    utterance: &str,
+    scope: Option<&str>,
+    limit: usize,
+) -> Result<Vec<PlaybookRecord>> {
+    if limit == 0 || utterance.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    let query_words = word_set(utterance);
+    let query_tags = crate::dream::extract_intent_tags(utterance);
+    if query_words.is_empty() && query_tags.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut seen = std::collections::BTreeSet::new();
+    let mut pool = Vec::new();
+    for pb in ctx.store.cross_scope_playbooks(scope, 40)? {
+        if seen.insert(pb.id.clone()) {
+            pool.push(pb);
+        }
+    }
+    for pb in ctx.store.list_playbooks(scope, 40)? {
+        if pb.verified_successes >= 1 && seen.insert(pb.id.clone()) {
+            pool.push(pb);
+        }
+    }
+
+    let mut scored: Vec<(i64, PlaybookRecord)> = Vec::new();
+    for pb in pool {
+        if pb.source != "taught" && pb.verified_successes == 0 { continue; }
+        let mut corpus = format!("{} {} {}", pb.display_name, pb.description, pb.triggers_json);
+        if let Ok(steps) = parse_steps(&pb) {
+            for st in &steps {
+                match st {
+                    PlaybookStep::Browser { .. } | PlaybookStep::BrowserGoal { .. } | PlaybookStep::OpenUrl { .. } => corpus.push_str(" web browser navigate"),
+                    PlaybookStep::DesktopGoal { .. } | PlaybookStep::LaunchApp { .. } => corpus.push_str(" desktop app ui"),
+                    PlaybookStep::WorkspaceGoal { .. } | PlaybookStep::LocateFile { .. } => corpus.push_str(" workspace files"),
+                    PlaybookStep::RunCommand { tool, .. } => {
+                        corpus.push(' ');
+                        corpus.push_str(tool);
+                    }
+                    PlaybookStep::InspectProcess { .. } => corpus.push_str(" process memory cpu"),
+                    PlaybookStep::Delegate { .. } => corpus.push_str(" code workspace edit"),
+                    PlaybookStep::Clock { .. } | PlaybookStep::Gmail => {}
+                }
+            }
+        }
+        let cand_words = word_set(&corpus);
+        let cand_tags = crate::dream::extract_intent_tags(&corpus);
+        let word_hits = query_words.iter().filter(|w| cand_words.contains(w)).count() as i64;
+        let tag_hits = query_tags.iter().filter(|t| cand_tags.contains(t)).count() as i64;
+        let total = word_hits * 12 + tag_hits * 8 + pb.verified_successes.min(5) * 2;
+        if word_hits >= 1 || tag_hits >= 2 {
+            scored.push((total, pb));
+        }
+    }
+    scored.sort_by(|a, b| b.0.cmp(&a.0));
+    Ok(scored.into_iter().take(limit).map(|(_, pb)| pb).collect())
+}
+
+fn infer_playbook_skill_meta(steps: &[PlaybookStep]) -> (&'static str, String, &'static str) {
+    for step in steps {
+        match step {
+            PlaybookStep::BrowserGoal { url, .. } | PlaybookStep::Browser { url, .. } => {
+                let target = url
+                    .split('/')
+                    .nth(2)
+                    .unwrap_or("web")
+                    .to_owned();
+                return ("web", target, "re-verify DOM state & rendered screenshot on current origin");
+            }
+            PlaybookStep::DesktopGoal { window, .. } => {
+                return ("desktop_ui", window.clone(), "verify control witness state changed cleanly");
+            }
+            PlaybookStep::WorkspaceGoal { .. } | PlaybookStep::LocateFile { .. } => {
+                return ("workspace", "workspace".to_owned(), "read back written or edited file to verify");
+            }
+            PlaybookStep::RunCommand { tool, .. } => {
+                return ("cli", tool.clone(), "check command exit status and stdout verification");
+            }
+            PlaybookStep::Delegate { .. } => {
+                return ("workspace", "delegate".to_owned(), "verify build/test outcome in workspace");
+            }
+            _ => {}
+        }
+    }
+    ("workflow", "general".to_owned(), "independently verify post-action output")
 }
 
 fn normalize_utterance(text: &str) -> String {
@@ -611,6 +730,14 @@ mod tests {
             }]
         );
 
+        for id in ["t-verify-1", "t-verify-2"] {
+            let task = jean_store::TaskRecord::new(id.into(), "test".into(), Some("test".into()), "{}".into());
+            ctx.store.insert_task(&task).unwrap();
+            for state in [jean_protocol::TaskState::Running, jean_protocol::TaskState::Verifying, jean_protocol::TaskState::Succeeded] {
+                ctx.store.transition(id, state, None).unwrap();
+            }
+            ctx.store.set_outcome(id, "proven", "checked").unwrap();
+        }
         // Learn from a verified task and verify subsequent paraphrase recalls it.
         let learned = learn_from_verified_task(
             &ctx,
@@ -658,6 +785,41 @@ mod tests {
                 .is_none(),
             "unrelated query must not falsely match"
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn analogous_playbooks_match_structurally_across_scopes() {
+        let (ctx, dir) = temp_ctx("analogous");
+        save_typed_playbook(
+            &ctx,
+            "alpha-summarize",
+            "Alpha Summarize",
+            "Inspect workspace files and summarize project notes",
+            &["summarize project files in workspace alpha".into()],
+            Some(r"C:\work\alpha"),
+            &[],
+            &[PlaybookStep::WorkspaceGoal {
+                goal: "Summarize README".into(),
+            }],
+            "taught",
+        )
+        .unwrap();
+        let pb = ctx.store.get_playbook("alpha-summarize").unwrap().unwrap();
+        let task = jean_store::TaskRecord::new("t-analogous".into(), "summarize".into(), Some("workspace".into()), "{}".into());
+        ctx.store.insert_task(&task).unwrap();
+        for state in [jean_protocol::TaskState::Running, jean_protocol::TaskState::Verifying, jean_protocol::TaskState::Succeeded] {
+            ctx.store.transition("t-analogous", state, None).unwrap();
+        }
+        ctx.store.set_outcome("t-analogous", "proven", "checked").unwrap();
+        ctx.store.record_playbook_run(&pb.id, Some("t-analogous"), "verified_success", 80, "ok").unwrap();
+
+        let analogous =
+            find_analogous_playbooks(&ctx, "Inspect and summarize docs in workspace beta", Some(r"C:\work\beta"), 3)
+                .unwrap();
+        assert_eq!(analogous.len(), 1);
+        assert_eq!(analogous[0].name, "alpha-summarize");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

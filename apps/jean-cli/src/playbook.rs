@@ -494,6 +494,9 @@ pub(crate) fn execute_steps(
                         "result: Playing {} ({:.2}s -> {:.2}s, {}x{}) ({})",
                         pb.video_title, pb.start_secs, pb.end_secs, pb.video_width, pb.video_height, report.url
                     );
+                    if report.verdict.is_proven() {
+                        println!("watch_url: {}", report.url);
+                    }
                     summaries.push(format!("played {}", pb.video_title));
                 } else if !report.title.is_empty() {
                     println!("result: {} ({})", report.title, report.url);
@@ -505,6 +508,13 @@ pub(crate) fn execute_steps(
                 let exit = crate::phase3::browser_exit(&report);
                 if exit != 0 {
                     return Ok((ExitCode::from(exit as u8), summaries.join("; ")));
+                }
+            }
+            PlaybookStep::BrowserGoal { url, goal } => {
+                let code = crate::browser_goal::run(ctx, url, goal, prompt, cancel)?;
+                summaries.push(format!("web goal ({url}): {goal}"));
+                if code != ExitCode::SUCCESS {
+                    return Ok((code, summaries.join("; ")));
                 }
             }
             PlaybookStep::OpenUrl { url } => {
@@ -603,6 +613,7 @@ pub(crate) fn describe_step(step: &PlaybookStep) -> String {
         ),
         PlaybookStep::WorkspaceGoal { goal } => format!("workspace goal: {goal}"),
         PlaybookStep::Browser { url, .. } => format!("browse `{url}`"),
+        PlaybookStep::BrowserGoal { url, goal } => format!("web task on `{url}`: {goal}"),
         PlaybookStep::OpenUrl { url } => format!("open `{url}`"),
         PlaybookStep::Clock { scope } => format!("read clock ({scope})"),
         PlaybookStep::Gmail => "open Gmail".to_owned(),
@@ -622,7 +633,7 @@ mod tests {
     use jean_policy::ScriptedPrompt;
 
     #[test]
-    fn playbook_lifecycle_teaches_executes_records_verified_run_and_undoes() {
+    fn playbook_lifecycle_records_unverified_replay_without_credit() {
         let dir = std::env::temp_dir().join(format!(
             "jean-cli-playbook-{}-{}",
             std::process::id(),
@@ -663,7 +674,7 @@ mod tests {
         assert_eq!(code, ExitCode::SUCCESS);
 
         let updated = ctx.store.get_playbook(&pb.name).unwrap().unwrap();
-        assert_eq!(updated.verified_successes, 1);
+        assert_eq!(updated.verified_successes, 0);
         assert_eq!(ctx.store.playbook_runs(&pb.id, 10).unwrap().len(), 1);
         assert!(!ctx.store.recent_episodes(None, 10).unwrap().is_empty());
 
