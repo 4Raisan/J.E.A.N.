@@ -153,6 +153,74 @@ pub struct PlaybookRunRecord {
     pub at_ms: i64,
 }
 
+pub const MAX_SKILL_TITLE_CHARS: usize = 120;
+pub const MAX_SKILL_TAGS_CHARS: usize = 260;
+pub const MAX_SKILL_VERIFY_CHARS: usize = 500;
+pub const MAX_SKILL_PITFALLS_CHARS: usize = 600;
+pub const MAX_LINK_ID_CHARS: usize = 120;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KnowledgeSkill {
+    pub id: String,
+    pub slug: String,
+    pub title: String,
+    pub domain: String,
+    pub abstract_pattern: String,
+    pub applicability_tags: String,
+    pub verification_strategy: String,
+    pub pitfalls: String,
+    pub source_scopes: String,
+    pub transfer_count: i64,
+    pub verified_successes: i64,
+    pub failures: i64,
+    pub confidence: i64,
+    pub status: String,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewKnowledgeSkill {
+    pub id: String,
+    pub slug: String,
+    pub title: String,
+    pub domain: String,
+    pub abstract_pattern: String,
+    pub applicability_tags: String,
+    pub verification_strategy: String,
+    pub pitfalls: String,
+    pub source_scopes: Vec<String>,
+    pub confidence: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SkillUpsertOutcome {
+    Created(KnowledgeSkill),
+    Reinforced(KnowledgeSkill),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MemoryLink {
+    pub id: i64,
+    pub source_kind: String,
+    pub source_id: String,
+    pub target_kind: String,
+    pub target_id: String,
+    pub relation: String,
+    pub weight: i64,
+    pub created_at_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewMemoryLink {
+    pub source_kind: String,
+    pub source_id: String,
+    pub target_kind: String,
+    pub target_id: String,
+    pub relation: String,
+    pub weight: i64,
+}
+
 impl Store {
     // ── episodic memory ──────────────────────────────────────────────────
 
@@ -208,6 +276,13 @@ impl Store {
         })
     }
 
+    pub fn has_task_episode(&self, task_id: &str, kind: &str) -> Result<bool> {
+        self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM memory_episodes WHERE task_id=?1 AND kind=?2)",
+            params![task_id, kind], |row| row.get(0),
+        ).map_err(StoreError::sqlite("check for existing task episode"))
+    }
+
     pub fn unconsolidated_episodes(
         &self,
         scope: Option<&str>,
@@ -222,8 +297,8 @@ impl Store {
                         "SELECT id, kind, scope, summary, tags, salience, task_id,
                                 consolidated, created_at_ms, last_recalled_ms, recall_count
                          FROM memory_episodes
-                         WHERE consolidated = 0 AND (scope = '' OR scope = ?1)
-                         ORDER BY created_at_ms ASC LIMIT ?2",
+                         WHERE consolidated = 0 AND scope = ?1
+                         ORDER BY created_at_ms ASC, rowid ASC LIMIT ?2",
                     )
                     .map_err(StoreError::sqlite("prepare unconsolidated episodes"))?;
                 let rows = stmt
@@ -239,7 +314,7 @@ impl Store {
                                 consolidated, created_at_ms, last_recalled_ms, recall_count
                          FROM memory_episodes
                          WHERE consolidated = 0
-                         ORDER BY created_at_ms ASC LIMIT ?1",
+                         ORDER BY created_at_ms ASC, rowid ASC LIMIT ?1",
                     )
                     .map_err(StoreError::sqlite("prepare unconsolidated episodes"))?;
                 let rows = stmt
@@ -708,7 +783,8 @@ impl Store {
                    AND origin != 'operator'
                    AND updated_at_ms < ?1
                    AND (last_recalled_ms IS NULL OR last_recalled_ms < ?1)
-                   AND recall_count = 0",
+                   AND recall_count = 0
+                   AND evidence_count < 3",
                 params![stale_before_ms, decay],
             )
             .map_err(StoreError::sqlite("decay stale memory notes"))?;
@@ -719,7 +795,8 @@ impl Store {
                  WHERE status = 'active'
                    AND origin != 'operator'
                    AND salience <= ?1
-                   AND recall_count = 0",
+                   AND recall_count = 0
+                   AND evidence_count < 3",
                 params![threshold, now_ms()],
             )
             .map_err(StoreError::sqlite("archive low-salience memory notes"))?;
@@ -1088,6 +1165,13 @@ impl Store {
         Ok(Some(existing))
     }
 
+    pub fn has_playbook_evidence(&self, task_id: &str) -> Result<bool> {
+        self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM playbook_evidence WHERE task_id=?1)",
+            params![task_id], |row| row.get(0),
+        ).map_err(StoreError::sqlite("check playbook evidence"))
+    }
+
     pub fn record_playbook_run(
         &self,
         playbook_id: &str,
@@ -1096,7 +1180,7 @@ impl Store {
         duration_ms: i64,
         notes: &str,
     ) -> Result<()> {
-        let outcome = valid_enum(
+        let mut outcome = valid_enum(
             outcome,
             &[
                 "dispatched",
@@ -1114,6 +1198,23 @@ impl Store {
             .conn
             .unchecked_transaction()
             .map_err(StoreError::sqlite("begin record playbook run"))?;
+        if outcome == "verified_success" {
+            let claimed = if let Some(task_id) = task_id {
+                tx.execute(
+                    "INSERT OR IGNORE INTO playbook_evidence(task_id,playbook_id,recorded_at_ms)
+                     SELECT id,?2,?3 FROM tasks WHERE id=?1 AND state='succeeded' AND outcome='proven'",
+                    params![task_id, playbook_id, now],
+                ).map_err(StoreError::sqlite("claim playbook evidence"))?
+            } else { 0 };
+            if claimed == 0 {
+                let already_counted: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM playbook_evidence WHERE task_id=?1)",
+                    params![task_id], |r| r.get(0),
+                ).map_err(StoreError::sqlite("check duplicate playbook evidence"))?;
+                if already_counted { return Ok(()) }
+                outcome = "uncertain";
+            }
+        }
         tx.execute(
             "INSERT INTO playbook_runs (playbook_id, task_id, outcome, duration_ms, notes, at_ms)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
@@ -1182,6 +1283,687 @@ impl Store {
             .map_err(StoreError::sqlite("query playbook runs"))?;
         collect(rows, "read playbook run")
     }
+
+    // ── transferable knowledge skills & associative memory graph (v8) ────
+
+    pub fn learn_skill(
+        &self,
+        skill: &NewKnowledgeSkill,
+        task_id: Option<&str>,
+    ) -> Result<Option<SkillUpsertOutcome>> {
+        let slug = valid_playbook_name(&skill.slug)?;
+        let title = valid_bounded_plain(&skill.title, MAX_SKILL_TITLE_CHARS, "skill title")?;
+        let domain = valid_enum(
+            &skill.domain,
+            &[
+                "web",
+                "desktop_ui",
+                "workspace",
+                "cli",
+                "debugging",
+                "workflow",
+                "general",
+            ],
+            "skill domain",
+        )?;
+        let abstract_pattern = valid_fact_text(&skill.abstract_pattern)?;
+        let applicability_tags =
+            valid_bounded_plain(&skill.applicability_tags, MAX_SKILL_TAGS_CHARS, "skill tags")?;
+        let verification_strategy = valid_bounded_plain(
+            &skill.verification_strategy,
+            MAX_SKILL_VERIFY_CHARS,
+            "skill verification_strategy",
+        )?;
+        let pitfalls =
+            valid_bounded_plain(&skill.pitfalls, MAX_SKILL_PITFALLS_CHARS, "skill pitfalls")?;
+        let incoming_scopes = sanitize_scopes(&skill.source_scopes)?;
+        let confidence = skill.confidence.clamp(0, if task_id.is_some() { 90 } else { 50 });
+        let now = now_ms();
+
+        let tx = self
+            .conn
+            .unchecked_transaction()
+            .map_err(StoreError::sqlite("begin upsert knowledge skill"))?;
+
+        // Claim and update in one transaction. A proposal with no run is
+        // searchable for inspection but can never reinforce another skill.
+        if let Some(id) = task_id {
+            let claimed = tx.execute(
+                "INSERT OR IGNORE INTO skill_evidence(task_id,slug,recorded_at_ms)
+                 SELECT id,?2,?3 FROM tasks WHERE id=?1 AND state='succeeded' AND outcome='proven'",
+                params![id, slug, now],
+            ).map_err(StoreError::sqlite("claim skill evidence"))?;
+            if claimed == 0 {
+                return Ok(None);
+            }
+        }
+        let existing = tx
+            .query_row(
+                "SELECT id, slug, title, domain, abstract_pattern, applicability_tags,
+                        verification_strategy, pitfalls, source_scopes, transfer_count,
+                        verified_successes, failures, confidence, status,
+                        created_at_ms, updated_at_ms
+                 FROM knowledge_skills WHERE slug = ?1 LIMIT 1",
+                params![slug],
+                row_to_skill,
+            )
+            .optional()
+            .map_err(StoreError::sqlite("lookup knowledge skill"))?;
+
+        if let Some(prev) = existing {
+            if task_id.is_none() || prev.status != "active" || prev.verified_successes == 0 {
+                return Ok(None);
+            }
+            let (merged_scopes_json, added_scope) =
+                merge_scope_lists(&prev.source_scopes, &incoming_scopes);
+            let merged_tags = merge_tag_csv(&prev.applicability_tags, &applicability_tags);
+            let merged_pitfalls = merge_pitfall_clauses(&prev.pitfalls, &pitfalls);
+            let merged_pattern =
+                if abstract_pattern.chars().count() >= prev.abstract_pattern.chars().count() {
+                    abstract_pattern
+                } else {
+                    prev.abstract_pattern.clone()
+                };
+            let merged_verify = if !verification_strategy.is_empty()
+                && verification_strategy.chars().count() >= prev.verification_strategy.chars().count()
+            {
+                verification_strategy
+            } else {
+                prev.verification_strategy.clone()
+            };
+            let next_transfers = if added_scope && prev.verified_successes >= 1 {
+                prev.transfer_count + 1
+            } else {
+                prev.transfer_count
+            };
+            let next_successes = prev.verified_successes + 1;
+            let next_confidence = (prev.confidence + if added_scope { 5 } else { 3 })
+                .max(confidence)
+                .clamp(0, 99);
+
+            tx.execute(
+                "UPDATE knowledge_skills
+                 SET title = ?2, domain = ?3, abstract_pattern = ?4, applicability_tags = ?5,
+                     verification_strategy = ?6, pitfalls = ?7, source_scopes = ?8,
+                     transfer_count = ?9, verified_successes = ?10, confidence = ?11,
+                     status = 'active', updated_at_ms = ?12
+                 WHERE id = ?1",
+                params![
+                    prev.id,
+                    title,
+                    domain,
+                    merged_pattern,
+                    merged_tags,
+                    merged_verify,
+                    merged_pitfalls,
+                    merged_scopes_json,
+                    next_transfers,
+                    next_successes,
+                    next_confidence,
+                    now
+                ],
+            )
+            .map_err(StoreError::sqlite("update knowledge skill"))?;
+            tx.commit()
+                .map_err(StoreError::sqlite("commit update knowledge skill"))?;
+
+            return Ok(Some(SkillUpsertOutcome::Reinforced(KnowledgeSkill {
+                title,
+                domain: domain.to_owned(),
+                abstract_pattern: merged_pattern,
+                applicability_tags: merged_tags,
+                verification_strategy: merged_verify,
+                pitfalls: merged_pitfalls,
+                source_scopes: merged_scopes_json,
+                transfer_count: next_transfers,
+                verified_successes: next_successes,
+                confidence: next_confidence,
+                status: "active".to_owned(),
+                updated_at_ms: now,
+                ..prev
+            })));
+        }
+
+        let scopes_json = serde_json::to_string(&incoming_scopes).map_err(|e| {
+            StoreError::Serialization {
+                what: "skill source_scopes",
+                reason: e.to_string(),
+            }
+        })?;
+        tx.execute(
+            "INSERT INTO knowledge_skills
+             (id, slug, title, domain, abstract_pattern, applicability_tags,
+              verification_strategy, pitfalls, source_scopes, transfer_count,
+              verified_successes, failures, confidence, status, created_at_ms, updated_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 0, ?12, 0, ?10, 'active', ?11, ?11)",
+            params![
+                skill.id,
+                slug,
+                title,
+                domain,
+                abstract_pattern,
+                applicability_tags,
+                verification_strategy,
+                pitfalls,
+                scopes_json,
+                confidence,
+                now,
+                task_id.is_some()
+            ],
+        )
+        .map_err(StoreError::sqlite("insert knowledge skill"))?;
+        tx.commit()
+            .map_err(StoreError::sqlite("commit insert knowledge skill"))?;
+
+        Ok(Some(SkillUpsertOutcome::Created(KnowledgeSkill {
+            id: skill.id.clone(),
+            slug,
+            title,
+            domain: domain.to_owned(),
+            abstract_pattern,
+            applicability_tags,
+            verification_strategy,
+            pitfalls,
+            source_scopes: scopes_json,
+            transfer_count: 0,
+            verified_successes: i64::from(task_id.is_some()),
+            failures: 0,
+            confidence,
+            status: "active".to_owned(),
+            created_at_ms: now,
+            updated_at_ms: now,
+        })))
+    }
+
+    pub fn get_knowledge_skill(&self, id_or_slug: &str) -> Result<Option<KnowledgeSkill>> {
+        let trimmed = id_or_slug.trim();
+        let slug_norm = trimmed.to_ascii_lowercase();
+        self.conn
+            .query_row(
+                "SELECT id, slug, title, domain, abstract_pattern, applicability_tags,
+                        verification_strategy, pitfalls, source_scopes, transfer_count,
+                        verified_successes, failures, confidence, status,
+                        created_at_ms, updated_at_ms
+                 FROM knowledge_skills
+                 WHERE id = ?1 OR slug = ?2
+                 LIMIT 1",
+                params![trimmed, slug_norm],
+                row_to_skill,
+            )
+            .optional()
+            .map_err(StoreError::sqlite("get knowledge skill"))
+    }
+
+    pub fn list_knowledge_skills(
+        &self,
+        domain: Option<&str>,
+        include_inactive: bool,
+        limit: usize,
+    ) -> Result<Vec<KnowledgeSkill>> {
+        let limit = limit.clamp(1, 200) as i64;
+        let status_clause = if include_inactive {
+            "1 = 1"
+        } else {
+            "status = 'active'"
+        };
+        match domain {
+            Some(dom) => {
+                let dom = valid_enum(
+                    dom,
+                    &[
+                        "web",
+                        "desktop_ui",
+                        "workspace",
+                        "cli",
+                        "debugging",
+                        "workflow",
+                        "general",
+                    ],
+                    "skill domain",
+                )?;
+                let sql = format!(
+                    "SELECT id, slug, title, domain, abstract_pattern, applicability_tags,
+                            verification_strategy, pitfalls, source_scopes, transfer_count,
+                            verified_successes, failures, confidence, status,
+                            created_at_ms, updated_at_ms
+                     FROM knowledge_skills
+                     WHERE {status_clause} AND domain = ?1
+                     ORDER BY confidence DESC, transfer_count DESC, updated_at_ms DESC
+                     LIMIT ?2"
+                );
+                let mut stmt = self
+                    .conn
+                    .prepare(&sql)
+                    .map_err(StoreError::sqlite("prepare list knowledge skills"))?;
+                let rows = stmt
+                    .query_map(params![dom, limit], row_to_skill)
+                    .map_err(StoreError::sqlite("query list knowledge skills"))?;
+                collect(rows, "read knowledge skill")
+            }
+            None => {
+                let sql = format!(
+                    "SELECT id, slug, title, domain, abstract_pattern, applicability_tags,
+                            verification_strategy, pitfalls, source_scopes, transfer_count,
+                            verified_successes, failures, confidence, status,
+                            created_at_ms, updated_at_ms
+                     FROM knowledge_skills
+                     WHERE {status_clause}
+                     ORDER BY confidence DESC, transfer_count DESC, updated_at_ms DESC
+                     LIMIT ?1"
+                );
+                let mut stmt = self
+                    .conn
+                    .prepare(&sql)
+                    .map_err(StoreError::sqlite("prepare list knowledge skills"))?;
+                let rows = stmt
+                    .query_map(params![limit], row_to_skill)
+                    .map_err(StoreError::sqlite("query list knowledge skills"))?;
+                collect(rows, "read knowledge skill")
+            }
+        }
+    }
+
+    pub fn search_knowledge_skills(
+        &self,
+        query: &str,
+        domain: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<KnowledgeSkill>> {
+        let trimmed = query.trim();
+        if trimmed.is_empty() {
+            return Ok(Vec::new());
+        }
+        let tokens: Vec<String> = trimmed
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|w| w.len() >= 2)
+            .take(12)
+            .map(|w| format!("\"{}\"", w.replace('"', "\"\"")))
+            .collect();
+        if tokens.is_empty() {
+            return Ok(Vec::new());
+        }
+        let expression = tokens.join(" OR ");
+        let limit = limit.clamp(1, MAX_SEARCH_LIMIT) as i64;
+        let dom = domain
+            .map(|d| {
+                valid_enum(
+                    d,
+                    &[
+                        "web",
+                        "desktop_ui",
+                        "workspace",
+                        "cli",
+                        "debugging",
+                        "workflow",
+                        "general",
+                    ],
+                    "skill domain",
+                )
+            })
+            .transpose()?;
+        let domain_filter = if dom.is_some() {
+            "AND (knowledge_skills.domain = ?3 OR knowledge_skills.domain = 'general')"
+        } else {
+            ""
+        };
+        let _guard = QueryOnly::new(&self.conn)?;
+        let _budget = SearchBudget::install(&self.conn)?;
+
+        let sql = format!(
+            "SELECT knowledge_skills.id, knowledge_skills.slug, knowledge_skills.title,
+                    knowledge_skills.domain, knowledge_skills.abstract_pattern,
+                    knowledge_skills.applicability_tags, knowledge_skills.verification_strategy,
+                    knowledge_skills.pitfalls, knowledge_skills.source_scopes,
+                    knowledge_skills.transfer_count, knowledge_skills.verified_successes,
+                    knowledge_skills.failures, knowledge_skills.confidence,
+                    knowledge_skills.status, knowledge_skills.created_at_ms,
+                    knowledge_skills.updated_at_ms
+             FROM knowledge_skills_fts
+             JOIN knowledge_skills ON knowledge_skills.rowid = knowledge_skills_fts.rowid
+             WHERE knowledge_skills_fts MATCH ?1 AND knowledge_skills.status = 'active' {domain_filter}
+             ORDER BY bm25(knowledge_skills_fts), knowledge_skills.confidence DESC
+             LIMIT ?2"
+        );
+        let mut stmt = self
+            .conn
+            .prepare(&sql)
+            .map_err(StoreError::sqlite("prepare knowledge skill search"))?;
+        let mut bindings: Vec<Box<dyn rusqlite::types::ToSql>> =
+            vec![Box::new(expression), Box::new(limit)];
+        if let Some(d) = dom {
+            bindings.push(Box::new(d.to_owned()));
+        }
+        let rows = stmt
+            .query_map(rusqlite::params_from_iter(bindings.iter()), row_to_skill)
+            .map_err(|e| classify_sqlite_error("knowledge skill search", e))?;
+        collect(rows, "read knowledge skill search row")
+    }
+
+    pub fn forget_knowledge_skill(&self, id_or_slug: &str) -> Result<Option<KnowledgeSkill>> {
+        let Some(existing) = self.get_knowledge_skill(id_or_slug)? else {
+            return Ok(None);
+        };
+        self.conn
+            .execute("DELETE FROM knowledge_skills WHERE id = ?1", params![existing.id])
+            .map_err(StoreError::sqlite("delete knowledge skill"))?;
+        Ok(Some(existing))
+    }
+
+    pub fn add_memory_link(&self, link: &NewMemoryLink) -> Result<MemoryLink> {
+        let source_kind = valid_enum(
+            &link.source_kind,
+            &["fact", "note", "episode", "playbook", "skill"],
+            "link source_kind",
+        )?;
+        let target_kind = valid_enum(
+            &link.target_kind,
+            &["fact", "note", "episode", "playbook", "skill"],
+            "link target_kind",
+        )?;
+        let relation = valid_enum(
+            &link.relation,
+            &[
+                "supports",
+                "contradicts",
+                "generalizes",
+                "transfers_to",
+                "recovered_by",
+                "used_in",
+                "supersedes",
+            ],
+            "link relation",
+        )?;
+        let source_id = valid_bounded_plain(&link.source_id, MAX_LINK_ID_CHARS, "link source_id")?;
+        let target_id = valid_bounded_plain(&link.target_id, MAX_LINK_ID_CHARS, "link target_id")?;
+        if source_id.is_empty() || target_id.is_empty() {
+            return Err(StoreError::Memory {
+                reason: "memory link source_id and target_id must not be empty".to_owned(),
+            });
+        }
+        let weight = link.weight.clamp(1, 100);
+        let now = now_ms();
+
+        self.conn
+            .execute(
+                "INSERT INTO memory_links
+                 (source_kind, source_id, target_kind, target_id, relation, weight, created_at_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                 ON CONFLICT(source_kind, source_id, relation, target_kind, target_id)
+                 DO UPDATE SET weight = MAX(memory_links.weight, excluded.weight)",
+                params![source_kind, source_id, target_kind, target_id, relation, weight, now],
+            )
+            .map_err(StoreError::sqlite("upsert memory link"))?;
+
+        self.conn
+            .query_row(
+                "SELECT id, source_kind, source_id, target_kind, target_id, relation, weight, created_at_ms
+                 FROM memory_links
+                 WHERE source_kind = ?1 AND source_id = ?2 AND relation = ?3
+                   AND target_kind = ?4 AND target_id = ?5",
+                params![source_kind, source_id, relation, target_kind, target_id],
+                row_to_link,
+            )
+            .map_err(StoreError::sqlite("fetch upserted memory link"))
+    }
+
+    pub fn links_for(&self, kind: &str, id: &str, limit: usize) -> Result<Vec<MemoryLink>> {
+        let kind = valid_enum(
+            kind,
+            &["fact", "note", "episode", "playbook", "skill"],
+            "link node kind",
+        )?;
+        let id = id.trim();
+        let limit = limit.clamp(1, 100) as i64;
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT id, source_kind, source_id, target_kind, target_id, relation, weight, created_at_ms
+                 FROM trusted_memory_links
+                 WHERE (source_kind = ?1 AND source_id = ?2)
+                    OR (target_kind = ?1 AND target_id = ?2)
+                 ORDER BY weight DESC, created_at_ms DESC
+                 LIMIT ?3",
+            )
+            .map_err(StoreError::sqlite("prepare links_for"))?;
+        let rows = stmt
+            .query_map(params![kind, id, limit], row_to_link)
+            .map_err(StoreError::sqlite("query links_for"))?;
+        collect(rows, "read memory link")
+    }
+
+    pub fn list_memory_links(&self, limit: usize) -> Result<Vec<MemoryLink>> {
+        let limit = limit.clamp(1, 200) as i64;
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT id, source_kind, source_id, target_kind, target_id, relation, weight, created_at_ms
+                 FROM trusted_memory_links
+                 ORDER BY weight DESC, created_at_ms DESC
+                 LIMIT ?1",
+            )
+            .map_err(StoreError::sqlite("prepare list memory links"))?;
+        let rows = stmt
+            .query_map(params![limit], row_to_link)
+            .map_err(StoreError::sqlite("query list memory links"))?;
+        collect(rows, "read memory link")
+    }
+
+    pub fn get_memory_note_by_id(&self, id: &str) -> Result<Option<MemoryNote>> {
+        self.conn
+            .query_row(
+                "SELECT id, category, scope, topic_key, text, confidence, salience, origin,
+                        status, superseded_by, evidence_count, recall_count, last_recalled_ms,
+                        created_at_ms, updated_at_ms
+                 FROM memory_notes WHERE id = ?1 LIMIT 1",
+                params![id.trim()],
+                row_to_note,
+            )
+            .optional()
+            .map_err(StoreError::sqlite("get memory note by id"))
+    }
+
+    /// Fetch high-confidence procedural/lesson/environment notes from *other* scopes
+    /// for cross-domain / cross-workspace knowledge transfer.
+    pub fn cross_scope_memory_notes(
+        &self,
+        exclude_scope: Option<&str>,
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<MemoryNote>> {
+        let limit = limit.clamp(1, 50) as i64;
+        let excluded = exclude_scope
+            .map(valid_fact_scope)
+            .transpose()?
+            .unwrap_or_default();
+        let trimmed = query.trim();
+        let tokens: Vec<String> = trimmed
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|w| w.len() >= 3)
+            .take(10)
+            .map(|w| format!("\"{}\"", w.replace('"', "\"\"")))
+            .collect();
+
+        let mut results = Vec::new();
+        let mut seen = std::collections::BTreeSet::new();
+        if !tokens.is_empty() {
+            let expression = tokens.join(" OR ");
+            let _guard = QueryOnly::new(&self.conn)?;
+            let _budget = SearchBudget::install(&self.conn)?;
+            let mut stmt = self
+                .conn
+                .prepare(
+                    "SELECT memory_notes.id, memory_notes.category, memory_notes.scope,
+                            memory_notes.topic_key, memory_notes.text, memory_notes.confidence,
+                            memory_notes.salience, memory_notes.origin, memory_notes.status,
+                            memory_notes.superseded_by, memory_notes.evidence_count,
+                            memory_notes.recall_count, memory_notes.last_recalled_ms,
+                            memory_notes.created_at_ms, memory_notes.updated_at_ms
+                     FROM memory_notes_fts
+                     JOIN memory_notes ON memory_notes.rowid = memory_notes_fts.rowid
+                     WHERE memory_notes_fts MATCH ?1
+                       AND memory_notes.status = 'active'
+                       AND memory_notes.scope != ''
+                       AND memory_notes.scope != ?2
+                       AND memory_notes.confidence >= 70
+                       AND memory_notes.category IN ('lesson','procedure','environment')
+                     ORDER BY bm25(memory_notes_fts), memory_notes.confidence DESC, memory_notes.salience DESC
+                     LIMIT ?3",
+                )
+                .map_err(StoreError::sqlite("prepare cross scope fts notes"))?;
+            let rows = stmt
+                .query_map(params![expression, excluded, limit], row_to_note)
+                .map_err(|e| classify_sqlite_error("cross scope memory note search", e))?;
+            for row in rows {
+                if let Ok(note) = row {
+                    if seen.insert(note.id.clone()) {
+                        results.push(note);
+                    }
+                }
+            }
+        }
+
+        Ok(results)
+    }
+
+    pub fn cross_scope_playbooks(
+        &self,
+        exclude_scope: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<PlaybookRecord>> {
+        let limit = limit.clamp(1, 100) as i64;
+        let excluded = exclude_scope
+            .map(valid_fact_scope)
+            .transpose()?;
+        match excluded {
+            Some(ex) if !ex.is_empty() => {
+                let mut stmt = self
+                    .conn
+                    .prepare(
+                        "SELECT id, name, display_name, description, triggers_json, scope,
+                                parameters_json, steps_json, version, previous_steps_json, source,
+                                verified_successes, failures, last_used_ms, created_at_ms, updated_at_ms
+                         FROM playbooks
+                         WHERE scope != ?1 AND verified_successes >= 1
+                         ORDER BY verified_successes DESC, updated_at_ms DESC LIMIT ?2",
+                    )
+                    .map_err(StoreError::sqlite("prepare cross scope playbooks"))?;
+                let rows = stmt
+                    .query_map(params![ex, limit], row_to_playbook)
+                    .map_err(StoreError::sqlite("query cross scope playbooks"))?;
+                collect(rows, "read cross scope playbook")
+            }
+            _ => {
+                let mut stmt = self
+                    .conn
+                    .prepare(
+                        "SELECT id, name, display_name, description, triggers_json, scope,
+                                parameters_json, steps_json, version, previous_steps_json, source,
+                                verified_successes, failures, last_used_ms, created_at_ms, updated_at_ms
+                         FROM playbooks
+                         WHERE verified_successes >= 1
+                         ORDER BY verified_successes DESC, updated_at_ms DESC LIMIT ?1",
+                    )
+                    .map_err(StoreError::sqlite("prepare cross scope playbooks"))?;
+                let rows = stmt
+                    .query_map(params![limit], row_to_playbook)
+                    .map_err(StoreError::sqlite("query cross scope playbooks"))?;
+                collect(rows, "read cross scope playbook")
+            }
+        }
+    }
+}
+
+fn sanitize_scopes(raw: &[String]) -> Result<Vec<String>> {
+    let mut out = Vec::new();
+    for item in raw {
+        let clean = valid_fact_scope(item)?;
+        if !clean.is_empty() && !out.iter().any(|existing| existing == &clean) {
+            out.push(clean);
+            if out.len() >= 24 {
+                break;
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn merge_scope_lists(existing_json: &str, incoming: &[String]) -> (String, bool) {
+    let mut list: Vec<String> = serde_json::from_str(existing_json).unwrap_or_default();
+    let mut added = false;
+    for s in incoming {
+        if !s.is_empty() && !list.iter().any(|e| e == s) && list.len() < 24 {
+            list.push(s.clone());
+            added = true;
+        }
+    }
+    let encoded = serde_json::to_string(&list).unwrap_or_else(|_| "[]".to_owned());
+    (encoded, added)
+}
+
+fn merge_tag_csv(existing: &str, incoming: &str) -> String {
+    let mut tags: Vec<String> = Vec::new();
+    for src in [existing, incoming] {
+        for part in src.split(',') {
+            let trimmed = part.trim();
+            if !trimmed.is_empty()
+                && !tags.iter().any(|t| t.eq_ignore_ascii_case(trimmed))
+            {
+                tags.push(trimmed.to_owned());
+            }
+        }
+    }
+    let joined = tags.join(", ");
+    joined.chars().take(MAX_SKILL_TAGS_CHARS).collect()
+}
+
+fn merge_pitfall_clauses(existing: &str, incoming: &str) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    for src in [existing, incoming] {
+        for piece in src.split(';') {
+            let trimmed = piece.trim();
+            if !trimmed.is_empty()
+                && !parts.iter().any(|p| p.eq_ignore_ascii_case(trimmed))
+            {
+                parts.push(trimmed.to_owned());
+            }
+        }
+    }
+    let joined = parts.join("; ");
+    joined.chars().take(MAX_SKILL_PITFALLS_CHARS).collect()
+}
+
+fn row_to_skill(row: &rusqlite::Row<'_>) -> rusqlite::Result<KnowledgeSkill> {
+    Ok(KnowledgeSkill {
+        id: row.get(0)?,
+        slug: row.get(1)?,
+        title: row.get(2)?,
+        domain: row.get(3)?,
+        abstract_pattern: row.get(4)?,
+        applicability_tags: row.get(5)?,
+        verification_strategy: row.get(6)?,
+        pitfalls: row.get(7)?,
+        source_scopes: row.get(8)?,
+        transfer_count: row.get(9)?,
+        verified_successes: row.get(10)?,
+        failures: row.get(11)?,
+        confidence: row.get(12)?,
+        status: row.get(13)?,
+        created_at_ms: row.get(14)?,
+        updated_at_ms: row.get(15)?,
+    })
+}
+
+fn row_to_link(row: &rusqlite::Row<'_>) -> rusqlite::Result<MemoryLink> {
+    Ok(MemoryLink {
+        id: row.get(0)?,
+        source_kind: row.get(1)?,
+        source_id: row.get(2)?,
+        target_kind: row.get(3)?,
+        target_id: row.get(4)?,
+        relation: row.get(5)?,
+        weight: row.get(6)?,
+        created_at_ms: row.get(7)?,
+    })
 }
 
 fn valid_enum<'a>(value: &str, allowed: &[&'a str], label: &str) -> Result<&'a str> {
@@ -1460,6 +2242,12 @@ mod tests {
         assert_eq!(updated.version, 2);
         assert!(updated.previous_steps_json.is_some());
 
+        let task = crate::TaskRecord::new("t-1".into(), "morning".into(), Some("test".into()), "{}".into());
+        store.insert_task(&task).unwrap();
+        for state in [jean_protocol::state::TaskState::Running, jean_protocol::state::TaskState::Verifying, jean_protocol::state::TaskState::Succeeded] {
+            store.transition("t-1", state, None).unwrap();
+        }
+        store.set_outcome("t-1", "proven", "checked").unwrap();
         store
             .record_playbook_run(&updated.id, Some("t-1"), "verified_success", 42, "all good")
             .unwrap();
@@ -1471,5 +2259,94 @@ mod tests {
         assert_eq!(restored.version, 1);
         assert!(restored.steps_json.contains("sri-lanka"));
         assert!(!restored.steps_json.contains("gmail"));
+    }
+
+    #[test]
+    fn knowledge_skills_memory_links_and_cross_scope_queries_work_safely() {
+        let store = Store::open_in_memory().unwrap();
+
+        // Credentials must be refused in knowledge skills too.
+        let secret_err = store
+            .learn_skill(&NewKnowledgeSkill {
+                id: "sk-sec".into(),
+                slug: "secret-skill".into(),
+                title: "Bad skill".into(),
+                domain: "web".into(),
+                abstract_pattern: "Use token ghp_1234567890abcdefghij1234567890abcdef".into(),
+                applicability_tags: "web".into(),
+                verification_strategy: "none".into(),
+                pitfalls: String::new(),
+                source_scopes: vec![],
+                confidence: 80,
+            }, None)
+            .expect_err("credentials must be rejected in skills");
+        assert!(secret_err.to_string().contains("credential"));
+
+        let mut input = NewKnowledgeSkill {
+                id: "sk-1".into(),
+                slug: "web-filter-verify".into(),
+                title: "Locate filter input and verify updated list".into(),
+                domain: "web".into(),
+                abstract_pattern: "Inspect DOM controls, fill search/filter field, click submit/filter, then read updated list container.".into(),
+                applicability_tags: "web,search,filter,dom".into(),
+                verification_strategy: "Confirm list container text changed cleanly".into(),
+                pitfalls: "Avoid cached selectors across reloads".into(),
+                source_scopes: vec!["web:site-a.test".into()],
+                confidence: 78,
+            };
+        assert!(store.learn_skill(&input, Some("unknown")).unwrap().is_none());
+        for id in ["a", "b"] {
+            store.insert_task(&crate::TaskRecord::new(id.into(), "filter".into(), Some("web".into()), "{}".into())).unwrap();
+            for state in [jean_protocol::state::TaskState::Running, jean_protocol::state::TaskState::Verifying, jean_protocol::state::TaskState::Succeeded] {
+                store.transition(id, state, None).unwrap();
+            }
+            store.set_outcome(id, "proven", "checked").unwrap();
+        }
+        assert!(matches!(store.learn_skill(&input, Some("a")).unwrap(), Some(SkillUpsertOutcome::Created(_))));
+        input.source_scopes = vec!["web:site-b.test".into()];
+        input.pitfalls = "Use fresh DOM".into();
+        assert!(store.learn_skill(&input, Some("a")).unwrap().is_none());
+        let Some(SkillUpsertOutcome::Reinforced(transferred)) = store.learn_skill(&input, Some("b")).unwrap() else { panic!("expected a transfer") };
+        assert_eq!(transferred.transfer_count, 1);
+        assert_eq!(transferred.verified_successes, 2);
+        assert!(transferred.source_scopes.contains("web:site-b.test"));
+
+        let found = store.search_knowledge_skills("filter list", Some("web"), 5).unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].slug, "web-filter-verify");
+
+        // Cross-scope notes & memory graph links
+        store
+            .upsert_memory_note(&NewMemoryNote {
+                id: "mn-alpha".into(),
+                category: "lesson".into(),
+                scope: r"C:\work\alpha".into(),
+                topic_key: "lesson.build".into(),
+                text: "Always run cargo test inside target dev script wrapper on Windows".into(),
+                confidence: 88,
+                salience: 80,
+                origin: "task_reflection".into(),
+            })
+            .unwrap();
+        let xnotes = store
+            .cross_scope_memory_notes(Some(r"C:\work\beta"), "Windows build cargo", 5)
+            .unwrap();
+        assert_eq!(xnotes.len(), 1);
+        assert_eq!(xnotes[0].id, "mn-alpha");
+
+        let link = store
+            .add_memory_link(&NewMemoryLink {
+                source_kind: "note".into(),
+                source_id: "mn-alpha".into(),
+                target_kind: "skill".into(),
+                target_id: "sk-1".into(),
+                relation: "generalizes".into(),
+                weight: 85,
+            })
+            .unwrap();
+        assert_eq!(link.weight, 85);
+        let note_links = store.links_for("note", "mn-alpha", 10).unwrap();
+        assert_eq!(note_links.len(), 1);
+        assert_eq!(note_links[0].target_id, "sk-1");
     }
 }

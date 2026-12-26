@@ -27,7 +27,7 @@ pub struct Migration {
 /// Hard-coded rather than derived so a truncated or reordered list is caught by
 /// the `schema_version_matches_the_last_migration` test instead of silently
 /// leaving databases half-migrated.
-pub const SCHEMA_VERSION: u32 = 8;
+pub const SCHEMA_VERSION: u32 = 9;
 
 /// Every migration, oldest first.
 pub const MIGRATIONS: &[Migration] = &[
@@ -71,7 +71,14 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "knowledge_skills_and_memory_links",
         sql: V8_SKILLS_AND_LINKS,
     },
+    Migration {
+        version: 9,
+        name: "verified_learning",
+        sql: V9_VERIFIED_LEARNING,
+    },
 ];
+
+const V9_VERIFIED_LEARNING: &str = include_str!("verified_learning.sql");
 
 /// The v1 schema.
 ///
@@ -1283,6 +1290,45 @@ mod tests {
                     "a later schema must not contain {forbidden}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn phase_seven_adds_reminders_append_only() {
+        let v7 = MIGRATIONS[6].sql;
+        assert!(v7.contains("CREATE TABLE reminders ("));
+        assert!(v7.contains("CREATE INDEX idx_reminders_due"));
+        for forbidden in ["ALTER TABLE", "DROP TABLE", "DROP INDEX"] {
+            assert!(!v7.contains(forbidden), "v7 must not contain {forbidden:?}");
+        }
+        for earlier in &MIGRATIONS[..6] {
+            assert!(!earlier.sql.contains("reminders"));
+        }
+    }
+
+    #[test]
+    fn phase_eight_adds_knowledge_skills_and_memory_links_append_only() {
+        let v8 = MIGRATIONS[7].sql;
+        for required in [
+            "CREATE TABLE knowledge_skills (",
+            "CREATE VIRTUAL TABLE knowledge_skills_fts USING fts5(",
+            "CREATE TABLE memory_links (",
+            "CREATE INDEX idx_knowledge_skills_active",
+            "CREATE INDEX idx_memory_links_source",
+            "CREATE INDEX idx_memory_links_target",
+        ] {
+            assert!(v8.contains(required), "v8 is missing {required:?}");
+        }
+        for forbidden in ["ALTER TABLE", "DROP TABLE", "DROP INDEX"] {
+            assert!(!v8.contains(forbidden), "v8 must not contain {forbidden:?}");
+        }
+        for event in ["insert", "update", "delete"] {
+            let needle = format!("CREATE TRIGGER knowledge_skills_fts_after_{event}");
+            assert!(v8.contains(&needle), "v8 is missing trigger {needle}");
+        }
+        for earlier in &MIGRATIONS[..7] {
+            assert!(!earlier.sql.contains("knowledge_skills"));
+            assert!(!earlier.sql.contains("memory_links"));
         }
     }
 }

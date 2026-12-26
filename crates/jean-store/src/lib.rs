@@ -39,10 +39,12 @@ use thiserror::Error;
 pub mod cognitive;
 pub mod memory;
 pub mod migrations;
+pub mod reminders;
 
 pub use cognitive::{
-    DreamCycleRecord, MemoryEpisode, MemoryNote, MemoryNoteHit, MemoryNoteUpsert, NewMemoryEpisode,
-    NewMemoryNote, NewPlaybook, PlaybookRecord, PlaybookRunRecord,
+    DreamCycleRecord, KnowledgeSkill, MemoryEpisode, MemoryLink, MemoryNote, MemoryNoteHit,
+    MemoryNoteUpsert, NewKnowledgeSkill, NewMemoryEpisode, NewMemoryLink, NewMemoryNote,
+    NewPlaybook, PlaybookRecord, PlaybookRunRecord, SkillUpsertOutcome,
 };
 pub use memory::{
     FactAddOutcome, FactHit, HistoryHit, HistoryIndexReport, HistorySource, Preference, SavedFact,
@@ -50,6 +52,7 @@ pub use memory::{
     MAX_SCOPE_CHARS, MAX_SEARCH_LIMIT, SNIPPET_TOKENS,
 };
 pub use migrations::{MIGRATIONS, SCHEMA_VERSION};
+pub use reminders::{ReminderRecord, MAX_REMINDER_MESSAGE_CHARS};
 
 #[derive(Debug, Error)]
 pub enum StoreError {
