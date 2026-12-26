@@ -13,6 +13,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from unittest import mock
 
@@ -23,10 +24,13 @@ if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
 
 import audio_meter
+import barge_in
+import config_editor
 import desktop_panels
 import gemini_listening
 import model_settings
 import voice_bench
+import windows_controls
 import workspace_trash
 
 from PyQt6.QtWidgets import QApplication, QMessageBox
@@ -95,9 +99,41 @@ class FakeGeminiConnection:
 
 
 class DesktopRegressionTests(unittest.TestCase):
+    def test_wake_opens_capture_without_waiting_for_speech_playback(self):
+        overlay = mock.Mock()
+        proc = overlay.wake_proc
+        proc.readAllStandardOutput.return_value = b"READY\nWAKE\n"
+        proc.readAllStandardError.return_value = b""
+        overlay._closing = False
+        overlay.wake_approval = None
+        overlay._wake_idle.return_value = True
+        for started in (True, False):
+            overlay.voice_turn = object() if started else None
+            overlay.wake_proc = proc
+            JEAN_DESKTOP.Overlay._wake_finished(overlay, proc, 0)
+            overlay._start_capture.assert_called_once_with(conversational=True)
+            overlay._start_capture.reset_mock()
+            self.assertEqual(overlay.voice_session, started)
+            overlay._speak_async.assert_not_called()
+
     @classmethod
     def setUpClass(cls):
         cls.app = QApplication.instance() or QApplication([])
+
+    @classmethod
+    def tearDownClass(cls):
+        if getattr(cls, "app", None) is not None:
+            cls.app.closeAllWindows()
+            cls.app.processEvents()
+        deadline = time.monotonic() + 1.5
+        for th in list(threading.enumerate()):
+            if th is threading.current_thread() or not th.is_alive():
+                continue
+            remaining = deadline - time.monotonic()
+            if remaining > 0:
+                th.join(timeout=remaining)
+        if getattr(cls, "app", None) is not None:
+            cls.app.processEvents()
 
     def test_1_gemini_live_preserves_chunks_before_and_after_activity_end(self):
         fake = FakeGeminiConnection(
@@ -344,6 +380,8 @@ class DesktopRegressionTests(unittest.TestCase):
             )
 
         # Check sounddevice using the exact Python launcher JEAN uses for voice_capture.py.
+        for args_list in (voice_bench.UV_CAPTURE_ARGS, voice_bench.UV_ARGS_9, voice_bench.UV_ARGS_2):
+            self.assertNotIn("--offline", args_list)
         argv, cwd = voice_bench.capture_command(
             HERE / "dummy.wav", HERE / "dummy.stop"
         )
@@ -582,7 +620,8 @@ class DesktopRegressionTests(unittest.TestCase):
             self.assertIn("in Sri Lanka.", answer)
             run_mock.assert_not_called()
 
-        overlay = JEAN_DESKTOP.Overlay()
+        with mock.patch.object(JEAN_DESKTOP.Overlay, "refresh"):
+            overlay = JEAN_DESKTOP.Overlay()
         try:
             # Rolling chat context passed on second turn and cleared by "new conversation".
             calls = []
@@ -597,7 +636,6 @@ class DesktopRegressionTests(unittest.TestCase):
                 mock.patch.object(overlay, "_jean", side_effect=fake_chat_jean),
                 mock.patch.object(overlay, "_speak_async"),
             ):
-                overlay.mode = "chat"
                 overlay.busy = True
                 overlay._run_chat("Hi JEAN")
                 self.assertTrue(done.wait(timeout=3))
@@ -633,7 +671,6 @@ class DesktopRegressionTests(unittest.TestCase):
                 mock.patch.object(overlay, "_run_task", side_effect=on_escalate),
                 mock.patch.object(overlay, "_speak_async"),
             ):
-                overlay.mode = "smart"
                 overlay.busy = True
                 overlay._run_chat("check my memory pressure")
                 deadline = JEAN_DESKTOP.time.monotonic() + 3.0
@@ -649,8 +686,127 @@ class DesktopRegressionTests(unittest.TestCase):
         finally:
             overlay.close()
 
+    def test_voice_picker_previews_without_selecting_and_restores_per_engine(self):
+        from PyQt6.QtCore import QPoint, QSettings, Qt
+        from PyQt6.QtTest import QTest
+        from voice_picker import Voice
+
+        voices = [Voice("edge", "en-US-AvaMultilingualNeural", "Ava", "US"),
+                  Voice("kokoro", "af_bella", "Bella", "US"),
+                  Voice("kokoro", "bf_emma", "Emma", "GB"),
+                  Voice("sapi", "", "System default")]
+        with tempfile.TemporaryDirectory() as tmp:
+            settings = QSettings(str(Path(tmp) / "desktop.ini"), QSettings.Format.IniFormat)
+            settings.setValue("voice", "Microsoft Zira Desktop")
+            settings.setValue("wake_enabled", False)
+            with (
+                mock.patch.object(JEAN_DESKTOP, "QSettings", return_value=settings),
+                mock.patch.object(JEAN_DESKTOP, "available_voices", return_value=voices),
+                mock.patch.object(JEAN_DESKTOP.Overlay, "refresh"),
+                mock.patch.object(JEAN_DESKTOP.Overlay, "_jean", return_value=("", "")),
+            ):
+                overlay = JEAN_DESKTOP.Overlay()
+                try:
+                    overlay.show_settings()
+                    dialog = overlay.settings_dialog
+                    dialog.tabs.setCurrentIndex(1)
+                    box = dialog.voice_box
+                    self.assertEqual(box.currentData(), voices[0].key)
+                    box.showPopup()
+                    self.app.processEvents()
+                    view = box.view()
+                    pos = view.visualRect(box.model().index(2, 0)).center()
+                    with mock.patch.object(overlay, "_start_speech_chunk") as start:
+                        QTest.mouseClick(view.viewport(), Qt.MouseButton.LeftButton, pos=QPoint(18, pos.y()))
+                        start.assert_called_once_with(voices[2].greeting, False, preview=voices[2])
+                        self.assertTrue(view.isVisible())
+                        self.assertEqual(overlay.voice_choice.currentIndex(), 0)
+                        self.assertEqual(settings.value("voice"), "Microsoft Zira Desktop")
+                    QTest.mouseClick(view.viewport(), Qt.MouseButton.LeftButton, pos=pos)
+                    self.assertEqual(overlay.voice_choice.currentData(), "bf_emma")
+                    self.assertEqual(dialog.tts_provider_box.currentData(), "kokoro")
+                    overlay.set_tts_provider("edge")
+                    overlay.set_tts_provider("kokoro")
+                    self.assertEqual(box.currentData(), "bf_emma")
+                    overlay._mark_preview(voices[2])
+                    overlay.preview_sample(2)
+                    self.assertIsNone(box.preview_key)
+                finally:
+                    overlay.close()
+                again = JEAN_DESKTOP.Overlay()
+                try:
+                    self.assertEqual(again.voice_choice.currentData(), "bf_emma")
+                finally:
+                    again.close()
+
+    def test_smart_wake_yolo_startup_is_optional_and_allows_session_changes(self):
+        from PyQt6.QtCore import QSettings
+        with tempfile.TemporaryDirectory() as tmp:
+            settings = QSettings(str(Path(tmp) / "desktop.ini"), QSettings.Format.IniFormat)
+            settings.setValue("startup/smart_wake_yolo", True)
+            settings.setValue("mode", "task")
+            settings.setValue("wake_enabled", False)
+            settings.setValue("yolo", False)
+            with (
+                mock.patch.object(JEAN_DESKTOP, "QSettings", return_value=settings),
+                mock.patch.object(JEAN_DESKTOP.Overlay, "_sync_wake_listener"),
+                mock.patch.object(JEAN_DESKTOP.Overlay, "_jean", return_value=("", "")),
+            ):
+                for _ in range(2):
+                    ov = JEAN_DESKTOP.Overlay()
+                    try:
+                        self.assertEqual((ov.experience, ov.mode), ("pro", "smart"))
+                        self.assertTrue(ov.wake_button.isChecked())
+                        self.assertTrue(ov.yolo.isChecked())
+                        ov.wake_button.setChecked(False)
+                        ov.yolo.setChecked(False)
+                        ov.set_mode("chat")
+                        self.assertFalse(ov.wake_button.isChecked())
+                        self.assertFalse(ov.yolo.isChecked())
+                        self.assertEqual(ov.mode, "chat")
+                    finally:
+                        ov.close()
+                settings.setValue("startup/smart_wake_yolo", False)
+                ov = JEAN_DESKTOP.Overlay()
+                try:
+                    self.assertFalse(ov.wake_button.isChecked())
+                    self.assertFalse(ov.yolo.isChecked())
+                finally:
+                    ov.close()
+
+    def test_personal_recall_and_pro_startup(self):
+        from PyQt6.QtCore import QSettings
+        self.assertEqual(JEAN_DESKTOP.clock_request("Jin, what is the time right now?"), "device")
+        with tempfile.TemporaryDirectory() as tmp:
+            settings = QSettings(str(Path(tmp) / "desktop.ini"), QSettings.Format.IniFormat)
+            settings.setValue("experience", "pro")
+            with mock.patch.object(JEAN_DESKTOP, "QSettings", return_value=settings), mock.patch.object(JEAN_DESKTOP.Overlay, "refresh"):
+                for mode, yolo in (("smart", True), ("chat", False), ("task", True)):
+                    overlay = JEAN_DESKTOP.Overlay()
+                    try:
+                        self.assertEqual(overlay.mode, mode)
+                        self.assertEqual(overlay.yolo.isChecked(), yolo)
+                        self.assertEqual(overlay.mode_btn.text(), "Mode: " + mode.capitalize())
+                        for phrase in ("Do you know about my GitHub profile", "Jean, do you remember my Git Hub profile?"):
+                            done = threading.Event()
+                            def reply(*args, **kwargs):
+                                done.set()
+                                return "No matching memories.", ""
+                            with mock.patch.object(overlay, "_jean", side_effect=reply) as cli, mock.patch.object(overlay, "_run_task") as task, mock.patch.object(overlay, "_run_chat") as chat:
+                                overlay._submit_request(mode, phrase)
+                                self.assertTrue(done.wait(3))
+                                self.assertEqual(cli.call_args.args[0][1:], ["memory", "recall", "--spoken", "--personal", "--", "GitHub"])
+                                task.assert_not_called()
+                                chat.assert_not_called()
+                                self.app.processEvents()
+                        overlay.set_mode("task" if mode == "chat" else "chat")
+                        overlay.yolo.setChecked(not yolo)
+                    finally:
+                        overlay.close()
+
     def test_19_jarvis_voice_flow_spoken_memory_dreaming_and_playbooks(self):
-        overlay = JEAN_DESKTOP.Overlay()
+        with mock.patch.object(JEAN_DESKTOP.Overlay, "refresh"):
+            overlay = JEAN_DESKTOP.Overlay()
         try:
             # 1) Spoken replies read real memory content cleanly without raw IDs.
             overlay.voice_reply = ["fallback"]
@@ -699,7 +855,10 @@ class DesktopRegressionTests(unittest.TestCase):
                 overlay.pending_dream_turns = 3
                 overlay._maybe_idle_dream()
                 self.assertTrue(done.wait(timeout=3))
-                self.app.processEvents()
+                deadline = JEAN_DESKTOP.time.monotonic() + 1.0
+                while overlay.pending_dream_turns != 0 and JEAN_DESKTOP.time.monotonic() < deadline:
+                    self.app.processEvents()
+                    JEAN_DESKTOP.time.sleep(0.01)
                 self.assertIn("dream", calls[0][0])
                 self.assertEqual(overlay.pending_dream_turns, 0)
 
@@ -877,14 +1036,30 @@ class DesktopRegressionTests(unittest.TestCase):
                             "hotkey polling timer should stay off when RegisterHotKey succeeded",
                         )
 
-                    # 2) Efficiency: when Wake is Off and not speaking, tick() does not poll COM playback meter.
+                    # 2) Efficiency & Wake On/Off: when Wake is Off and not speaking, tick() does not poll COM playback meter.
+                    # Even when playback is active (0.45) and Wake is On, tick() does not poll or pause Wake.
                     fake_meter = mock.MagicMock()
+                    fake_meter.wake_playback_peak.return_value = 0.45
+                    fake_meter.microphone.return_value = "Microphone Array"
                     overlay.playback_meter = fake_meter
                     overlay.speaking_proc = None
                     overlay.wake_button.setChecked(False)
+                    self.assertEqual(overlay.wake_button.text(), "Wake: Off")
                     overlay.tick()
                     fake_meter.wake_playback_peak.assert_not_called()
                     fake_meter.peak.assert_not_called()
+
+                    with mock.patch.object(overlay, "_sync_wake_listener"):
+                        overlay.wake_button.setChecked(True)
+                    self.assertEqual(overlay.wake_button.text(), "Wake: On")
+                    overlay.tick()
+                    fake_meter.wake_playback_peak.assert_not_called()
+                    self.assertEqual(overlay.wake_button.text(), "Wake: On")
+                    self.assertTrue(overlay._wake_idle())
+                    self.assertTrue(overlay._can_listen_for_stop())
+                    with mock.patch.object(overlay, "_sync_wake_listener"):
+                        overlay.wake_button.setChecked(False)
+                    self.assertEqual(overlay.wake_button.text(), "Wake: Off")
 
                     # 3) Safety: toggling YOLO on while a browser_origin_access dialog is open must NOT auto-approve it.
                     sent_inputs = []
@@ -913,21 +1088,56 @@ class DesktopRegressionTests(unittest.TestCase):
                             self.app.processEvents()
                     overlay.task_proc = None
 
-                    # 4) Unified SettingsDialog: clean 4 tabs, persists preferences, respects quiet mode & idle dream toggle.
+                    # 4) Unified SettingsDialog: clean 4 tabs, always-Smart mode, wake sync, respects quiet mode & idle dream toggle.
+                    self.assertEqual(overlay.mode, "smart")
+                    self.assertTrue(overlay.mode_btn.isHidden())
                     overlay.show_settings()
                     self.app.processEvents()
                     dlg = overlay.settings_dialog
                     self.assertIsNotNone(dlg)
+                    self.assertFalse(hasattr(dlg, "mode_box"))
                     self.assertEqual(dlg.tabs.count(), 4)
                     self.assertEqual(
                         [dlg.tabs.tabText(i).replace("&&", "&") for i in range(4)],
                         ["General", "Voice & Audio", "Safety & Tools", "Memory & Playbooks"],
                     )
-                    overlay.set_mode("task")
+                    with mock.patch.object(overlay, "_sync_wake_listener"):
+                        overlay.wake_button.setChecked(True)
+                    self.assertTrue(dlg.wake_check.isChecked())
+                    with mock.patch.object(overlay, "_sync_wake_listener"):
+                        overlay.wake_button.setChecked(False)
+                    self.assertFalse(dlg.wake_check.isChecked())
+
                     overlay.set_speak_replies(False)
                     overlay.set_brief_speech(False)
                     overlay.set_idle_dream_enabled(False)
                     overlay.set_workspace_path(tmp)
+
+                    # Dead capture_standby process is discarded rather than reused by _start_capture.
+                    dead_standby = mock.MagicMock()
+                    dead_standby.poll.return_value = 2
+                    dead_standby.stdin = mock.MagicMock()
+                    dead_standby.stdout = mock.MagicMock()
+                    overlay.capture_standby = dead_standby
+                    fresh_proc = mock.MagicMock()
+                    fresh_proc.stdout = iter([])
+                    fresh_proc.poll.return_value = 0
+                    with (
+                        mock.patch.object(JEAN_DESKTOP.subprocess, "Popen", return_value=fresh_proc) as popen_cap,
+                        mock.patch.object(JEAN_DESKTOP.threading, "Thread") as thread_mock,
+                    ):
+                        overlay._start_capture()
+                    self.assertTrue(popen_cap.called)
+                    dead_standby.stdin.write.assert_not_called()
+                    capture_threads = [
+                        c for c in thread_mock.call_args_list
+                        if c.kwargs.get("target") == overlay._capture_reader
+                    ]
+                    self.assertEqual(len(capture_threads), 1)
+                    if overlay.voice_turn is not None:
+                        overlay._finish_voice(overlay.voice_turn)
+                        overlay.listening = False
+                        overlay.capture_proc = None
 
                     # Quiet mode suppresses spoken output unless force=True (speaker test).
                     with mock.patch.object(JEAN_DESKTOP.subprocess, "Popen") as popen_mock:
@@ -944,10 +1154,11 @@ class DesktopRegressionTests(unittest.TestCase):
                 finally:
                     overlay.close()
 
-                # 5) Restarting Overlay loads all persisted settings cleanly.
+                # Simple mode stays Smart even if Pro previously used another mode.
+                make_settings().setValue("mode", "chat")
                 overlay2 = JEAN_DESKTOP.Overlay()
                 try:
-                    self.assertEqual(overlay2.mode, "task")
+                    self.assertEqual(overlay2.mode, "smart")
                     self.assertFalse(overlay2.speak_replies)
                     self.assertFalse(overlay2.brief_speech)
                     self.assertFalse(overlay2.idle_dream_enabled)
@@ -955,6 +1166,446 @@ class DesktopRegressionTests(unittest.TestCase):
                     self.assertEqual(overlay2.workspace.text(), tmp)
                 finally:
                     overlay2.close()
+
+    def test_23_acoustic_barge_in_echo_guard_and_capture_reopen(self):
+        self.assertEqual(barge_in.parse_barge_in_line("HEARD 0.91 Stop Jean"), (0.91, "Stop Jean"))
+        self.assertIsNone(barge_in.parse_barge_in_line("READY"))
+
+        gate = barge_in.BargeInGate
+        # Reject attack transient, low confidence, speaker echo, and self-mention when TTS says JEAN.
+        self.assertFalse(gate.should_trigger("Jean", 0.95, speaker_peak=0.2, mic_peak=0.4, elapsed_ms=100)[0])
+        self.assertFalse(gate.should_trigger("Jean", 0.72, speaker_peak=0.0, mic_peak=0.3, elapsed_ms=500)[0])
+        self.assertFalse(gate.should_trigger("Jean", 0.90, speaker_peak=0.30, mic_peak=0.14, elapsed_ms=600)[0])
+        self.assertFalse(gate.should_trigger(
+            "Jean", 0.85, spoken_text="This is JEAN reporting status.",
+            speaker_peak=0.25, mic_peak=0.32, elapsed_ms=600,
+        )[0])
+        self.assertFalse(gate.should_trigger("Jean", 0.90, speaker_peak=0.25, mic_peak=None, elapsed_ms=600)[0])
+
+        # Accept real near-field user speech above speaker floor.
+        ok, _ = gate.should_trigger(
+            "Stop Jean", 0.93, spoken_text="Here is the status.",
+            speaker_peak=0.20, mic_peak=0.36, elapsed_ms=700,
+        )
+        self.assertTrue(ok)
+
+        # Verify Overlay barge-in rejects echo and triggers capture on near-field speech, flushing speech queue.
+        overlay = JEAN_DESKTOP.Overlay()
+        try:
+            fake_proc = mock.MagicMock()
+            fake_proc.poll.return_value = None
+            fake_meter = mock.MagicMock()
+            overlay.playback_meter = fake_meter
+            overlay.speaking_proc = fake_proc
+            overlay.speech_queue.append(("Second sentence.", False, False))
+            overlay.current_spoken_text = "JEAN status update."
+            overlay.speech_started_at = JEAN_DESKTOP.time.monotonic() - 1.0
+            overlay.barge_in_enabled = True
+
+            # Echo case: must NOT stop playback.
+            fake_meter.wake_playback_peak.return_value = 0.25
+            fake_meter.capture_peak.return_value = 0.10
+            with mock.patch.object(overlay, "_open_mic_after_barge_in") as reopen_mock:
+                overlay._on_barge_in_heard(0.89, "Jean")
+                self.assertIs(overlay.speaking_proc, fake_proc)
+                self.assertEqual(len(overlay.speech_queue), 1)
+                reopen_mock.assert_not_called()
+
+            # Real near-field barge-in: must stop speech, clear queue, and schedule mic reopen.
+            fake_meter.wake_playback_peak.return_value = 0.18
+            fake_meter.capture_peak.return_value = 0.42
+            with mock.patch.object(JEAN_DESKTOP.QTimer, "singleShot") as timer_mock:
+                overlay._on_barge_in_heard(0.94, "Stop Jean")
+                self.assertIsNone(overlay.speaking_proc)
+                self.assertEqual(len(overlay.speech_queue), 0)
+                self.assertTrue(
+                    any(c.args and c.args[0] == 180 for c in timer_mock.call_args_list),
+                    f"expected 180ms capture reopen timer, got {timer_mock.call_args_list}",
+                )
+        finally:
+            overlay.close()
+
+    def test_24_streaming_chat_ndjson_and_sentence_tts_queue(self):
+        ready, rem = JEAN_DESKTOP.split_speakable_sentences("First sentence done. Second part still")
+        self.assertEqual(ready, ["First sentence done."])
+        self.assertEqual(rem, "Second part still")
+
+        overlay = JEAN_DESKTOP.Overlay()
+        try:
+            # Verify sentence queue sequencing and flush on stop_speech_playback().
+            started_texts = []
+
+            def fake_chunk(text, task_result, *, full=False):
+                started_texts.append(text)
+                proc = mock.MagicMock()
+                proc.poll.return_value = None
+                overlay.speaking_proc = proc
+
+            with mock.patch.object(overlay, "_start_speech_chunk", side_effect=fake_chunk):
+                overlay.speak_replies = True
+                overlay._enqueue_speech("Sentence one.", False)
+                overlay._enqueue_speech("Sentence two.", False)
+                overlay._enqueue_speech("Sentence three.", False)
+                self.assertEqual(started_texts, ["Sentence one."])
+                self.assertEqual(len(overlay.speech_queue), 2)
+
+                # Natural completion pops sentence two.
+                p1 = overlay.speaking_proc
+                overlay._on_playback_finished(p1, "")
+                self.assertEqual(started_texts, ["Sentence one.", "Sentence two."])
+
+                # Stop speech clears queued sentence three.
+                overlay.stop_speech_playback()
+                self.assertEqual(len(overlay.speech_queue), 0)
+                self.assertIsNone(overlay.speaking_proc)
+
+            # Verify _run_chat consumes --stream NDJSON deltas, updates chat_history, and speaks incrementally.
+            spoken_calls = []
+            done = threading.Event()
+
+            def fake_jean_stream(argv, timeout, on_line, cancel=None, env=None, use_saved_models=True):
+                self.assertIn("--stream", argv)
+                for frame in (
+                    {"delta": "Systems are nominal and ready. "},
+                    {"delta": "Standing by for your next command."},
+                    {"done": True, "text": "Systems are nominal and ready. Standing by for your next command."},
+                ):
+                    on_line(json.dumps(frame) + "\n")
+                done.set()
+                return "", ""
+
+            with (
+                mock.patch.object(overlay, "_jean_stream", side_effect=fake_jean_stream),
+                mock.patch.object(
+                    overlay, "_enqueue_speech",
+                    side_effect=lambda txt, tr, **kw: spoken_calls.append(txt),
+                ),
+            ):
+                overlay.speak_replies = True
+                overlay.busy = True
+                overlay._run_chat("Status check")
+                self.assertTrue(done.wait(timeout=3))
+                deadline = JEAN_DESKTOP.time.monotonic() + 2.0
+                while overlay.busy and JEAN_DESKTOP.time.monotonic() < deadline:
+                    self.app.processEvents()
+                    JEAN_DESKTOP.time.sleep(0.01)
+                self.app.processEvents()
+                self.assertEqual(len(spoken_calls), 2)
+                self.assertEqual(len(overlay.chat_history), 2)
+                self.assertIn("Systems are nominal", overlay.detail.text())
+        finally:
+            overlay.close()
+
+    def test_25_real_cli_reminders_lifecycle_and_overlay_alerts(self):
+        # Verify natural reminder/timer phrase parsing.
+        self.assertEqual(
+            JEAN_DESKTOP.parse_reminder_request("Jean, please set a timer for 5 minutes called Tea"),
+            ["add", "Tea", "--in", "5 minutes", "--kind", "timer"],
+        )
+        self.assertEqual(
+            JEAN_DESKTOP.parse_reminder_request("Remind me in 20m to check the build"),
+            ["add", "check the build", "--in", "20m", "--kind", "reminder"],
+        )
+        self.assertEqual(
+            JEAN_DESKTOP.parse_reminder_request("Remind me every 1h to drink water"),
+            ["add", "drink water", "--every", "1h", "--kind", "recurring"],
+        )
+        self.assertEqual(JEAN_DESKTOP.parse_reminder_request("list reminders"), ["list"])
+        self.assertEqual(JEAN_DESKTOP.parse_reminder_request("cancel reminder Tea"), ["cancel", "--", "Tea"])
+
+        # Real CLI SQLite roundtrip against isolated temp JEAN_DATA_DIR.
+        if JEAN_DESKTOP.EXE.is_file():
+            with tempfile.TemporaryDirectory(prefix="jean-remind-e2e-") as tmp:
+                env = {**os.environ, "JEAN_DATA_DIR": tmp}
+                add_res = subprocess.run(
+                    [str(JEAN_DESKTOP.EXE), "remind", "add", "Stretch break", "--in", "4s", "--kind", "timer", "--json"],
+                    env=env, capture_output=True, text=True, timeout=15, check=True,
+                )
+                created = json.loads(add_res.stdout)
+                self.assertEqual(created["kind"], "timer")
+
+                due_early = subprocess.run(
+                    [str(JEAN_DESKTOP.EXE), "remind", "due", "--json"],
+                    env=env, capture_output=True, text=True, timeout=15, check=True,
+                )
+                self.assertEqual(json.loads(due_early.stdout), [])
+
+                JEAN_DESKTOP.time.sleep(4.2)
+                due_now = subprocess.run(
+                    [str(JEAN_DESKTOP.EXE), "remind", "due", "--json"],
+                    env=env, capture_output=True, text=True, timeout=15, check=True,
+                )
+                fired = json.loads(due_now.stdout)
+                self.assertEqual(len(fired), 1)
+                self.assertEqual(fired[0]["message"], "Stretch break")
+
+                due_again = subprocess.run(
+                    [str(JEAN_DESKTOP.EXE), "remind", "due", "--json"],
+                    env=env, capture_output=True, text=True, timeout=15, check=True,
+                )
+                self.assertEqual(json.loads(due_again.stdout), [])
+
+        overlay = JEAN_DESKTOP.Overlay()
+        try:
+            with (
+                mock.patch.object(overlay, "_enqueue_speech") as enq_mock,
+                mock.patch.object(overlay, "_notify_tray") as tray_mock,
+            ):
+                overlay._on_reminders_due([{"id": "rem-1", "kind": "timer", "message": "Stretch break"}])
+                self.assertEqual(overlay.title.text(), "Timer done")
+                self.assertIn("Stretch break", overlay.detail.text())
+                enq_mock.assert_called_once()
+                tray_mock.assert_called_once()
+        finally:
+            overlay.close()
+
+    def test_26_everyday_windows_controls_clipboard_redaction_and_screen_consent(self):
+        # 1) Secret redaction strips credentials completely.
+        raw = "token sk-secret1234567890abcd password=my-secret-pw https://bob:pass123@example.com/a"
+        redacted = windows_controls.redact_sensitive(raw)
+        self.assertNotIn("sk-secret1234567890abcd", redacted)
+        self.assertNotIn("my-secret-pw", redacted)
+        self.assertNotIn("pass123", redacted)
+
+        # 2) Command parser handles media, volume, clipboard, windows, and screen ask.
+        self.assertEqual(windows_controls.parse_companion_command("pause music"), ("media", "play_pause", None))
+        self.assertEqual(windows_controls.parse_companion_command("set volume to 35%"), ("volume_set", 35, None))
+        self.assertEqual(windows_controls.parse_companion_command("snap Notepad left"), ("window", "snap_left", "Notepad"))
+        self.assertEqual(windows_controls.parse_companion_command("what's on my screen?"), ("screen_ask", None, None))
+
+        overlay = JEAN_DESKTOP.Overlay()
+        try:
+            # Clipboard read redacts secrets and never writes raw text to activity log.
+            fake_cb = mock.MagicMock()
+            fake_cb.text.return_value = "my key sk-test1234567890abcdef"
+            overlay.activity_lines.clear()
+            with (
+                mock.patch.object(JEAN_DESKTOP.QApplication, "clipboard", return_value=fake_cb),
+                mock.patch.object(overlay, "_speak_async"),
+            ):
+                overlay.busy = True
+                self.assertTrue(overlay._handle_companion_control("Jean, read my clipboard"))
+                self.assertNotIn("sk-test1234567890abcdef", overlay.detail.text())
+                self.assertIn("[REDACTED]", overlay.detail.text())
+                self.assertFalse(any("sk-test1234567890abcdef" in ln for ln in overlay.activity_lines))
+
+            # Consent-gated "what's on my screen?": declining keeps everything offline (no _run_chat).
+            with (
+                mock.patch.object(JEAN_DESKTOP.QMessageBox, "exec", return_value=QMessageBox.StandardButton.No.value),
+                mock.patch.object(overlay, "_run_chat") as chat_mock,
+            ):
+                overlay._on_screen_observed({"title": "Editor", "hwnd": 1}, "Active window: Editor (code)")
+                chat_mock.assert_not_called()
+
+            with (
+                mock.patch.object(JEAN_DESKTOP.QMessageBox, "exec", return_value=QMessageBox.StandardButton.Yes.value),
+                mock.patch.object(overlay, "_run_chat") as chat_mock,
+            ):
+                overlay._on_screen_observed({"title": "Editor", "hwnd": 1}, "Active window: Editor (code)")
+                chat_mock.assert_called_once()
+        finally:
+            overlay.close()
+
+    def test_27_config_editor_settings_actions_watch_url_and_reactor_preserved(self):
+        # 1) Origin validator & atomic TOML editor preserve unrelated [model] and validate round-trip.
+        self.assertEqual(config_editor.validate_origin("https://www.youtube.com:443/"), "https://www.youtube.com")
+        self.assertEqual(config_editor.validate_origin("http://[::1]:8080"), "http://[::1]:8080")
+        for bad in ("javascript:alert(1)", "https://user:pw@youtube.com", "https://youtube.com/watch?v=1"):
+            with self.assertRaises(ValueError):
+                config_editor.validate_origin(bad)
+
+        with tempfile.TemporaryDirectory(prefix="jean-toml-ed-") as tmp:
+            cfg = Path(tmp) / "jean.toml"
+            cfg.write_text('config_version = 1\n\n[model]\nmodel = "mercury-3"\n', encoding="utf-8")
+            config_editor.save_editable_settings(cfg, {
+                "desktop_enabled": True,
+                "browser_enabled": True,
+                "browser_headless": False,
+                "allowed_origins": ["https://www.youtube.com/"],
+                "verify_command": "cargo test",
+            })
+            loaded = config_editor.load_editable_settings(cfg, root_dir=JEAN_DESKTOP.ROOT)
+            self.assertTrue(loaded["desktop_enabled"])
+            self.assertTrue(loaded["browser_enabled"])
+            self.assertFalse(loaded["browser_headless"])
+            self.assertEqual(loaded["allowed_origins"], ["https://www.youtube.com"])
+            self.assertEqual(loaded["verify_command"], "cargo test")
+            self.assertIn('model = "mercury-3"', cfg.read_text(encoding="utf-8"))
+
+        # 2) Valid YouTube watch URL gate & keep-watching handoff in _task_finished.
+        self.assertEqual(
+            JEAN_DESKTOP.valid_youtube_watch_url("https://www.youtube.com/watch?v=jNQXAC9IVRw"),
+            "https://www.youtube.com/watch?v=jNQXAC9IVRw",
+        )
+        self.assertIsNone(JEAN_DESKTOP.valid_youtube_watch_url("https://www.youtube.com/results?search_query=zoo"))
+        self.assertIsNone(JEAN_DESKTOP.valid_youtube_watch_url("https://evil.example/watch?v=123"))
+
+        overlay = JEAN_DESKTOP.Overlay()
+        try:
+            overlay.keep_watching_youtube = True
+            overlay.task_output = [
+                "result: Playing Me at the zoo (0.40s -> 1.80s, 320x240)",
+                "watch_url: https://www.youtube.com/watch?v=jNQXAC9IVRw",
+            ]
+            overlay.task_error = ""
+            overlay.review_preview = None
+            overlay.active_task_id = ""
+            fake_task_proc = mock.MagicMock()
+            fake_task_proc.canReadLine.return_value = False
+            fake_task_proc.bytesAvailable.return_value = 0
+            overlay.task_proc = fake_task_proc
+            with (
+                mock.patch.object(JEAN_DESKTOP.QDesktopServices, "openUrl", return_value=True) as open_url_mock,
+                mock.patch.object(overlay, "_speak_async"),
+            ):
+                overlay._task_finished(0, 0)
+                open_url_mock.assert_called_once()
+                self.assertEqual(
+                    open_url_mock.call_args[0][0].toString(),
+                    "https://www.youtube.com/watch?v=jNQXAC9IVRw",
+                )
+
+            # 3) Interactive SettingsDialog populates memories, playbooks, and reminders.
+            overlay.show_settings()
+            dlg = overlay.settings_dialog
+            dlg._populate_memory_lists(
+                [("f-1", "User likes Rust")],
+                [("morning-check", "morning-check · v1")],
+                [("rem-1", "[timer] Tea (rem-1)")],
+            )
+            self.assertEqual(dlg.memory_list.count(), 1)
+            self.assertEqual(dlg.playbook_list.count(), 1)
+            self.assertEqual(dlg.reminder_list.count(), 1)
+            dlg.close()
+        finally:
+            overlay.close()
+
+        # 4) Guarantee JEAN's main ring Reactor animation code has ZERO git modifications.
+        diff_res = subprocess.run(
+            ["git", "diff", "-U0", "--", "tools/jean-desktop/jean-desktop.py"],
+            cwd=JEAN_DESKTOP.ROOT, capture_output=True, text=True, timeout=10,
+        )
+        # Check no hunk touches lines 378..557 (original Reactor span).
+        for line in diff_res.stdout.splitlines():
+            if line.startswith("@@ "):
+                # Parse @@ -start,count ...
+                old_hdr = line.split(" ")[1]
+                start = int(old_hdr[1:].split(",")[0])
+                count = int(old_hdr[1:].split(",")[1]) if "," in old_hdr else 1
+                end = start + max(count, 1) - 1
+                self.assertTrue(
+                    end < 378 or start > 556,
+                    f"Reactor animation lines 378..556 must never be touched (saw hunk {line})",
+                )
+
+    def test_28_browser_goal_approval_guard_skills_ui_and_reactor_intact(self):
+        self.assertIn("browser_goal_observation", JEAN_DESKTOP.EXPLICIT_APPROVAL_OPERATIONS)
+        overlay = JEAN_DESKTOP.Overlay()
+        try:
+            # 1) YOLO enabled must NEVER auto-approve browser_goal_observation (or clear open prompt).
+            sent_inputs = []
+            overlay.task_proc = object()
+            overlay.cancel_sent = False
+            overlay.yolo.setChecked(True)
+            with mock.patch.object(overlay, "_send_task_input", side_effect=sent_inputs.append):
+                overlay._ask_approval({
+                    "id": 77,
+                    "summary": "inspect interactive DOM controls on https://example.com/unknown",
+                    "operation": "browser_goal_observation",
+                    "tool": "browser.local",
+                    "tier": "high",
+                    "capabilities": ["browser.drive", "browser.dom_observe"],
+                    "timeout_ms": 30000,
+                })
+                self.assertEqual(sent_inputs, [], "YOLO must not auto-approve browser_goal_observation")
+                self.assertIsNotNone(overlay.approval)
+                self.assertIn("AWAITING APPROVAL", overlay.status.text())
+                overlay.yolo.setChecked(False)
+                overlay.yolo.setChecked(True)
+                self.app.processEvents()
+                self.assertEqual(sent_inputs, [], "_set_yolo must never auto-approve open browser_goal_observation")
+                overlay._answer_approval("task denied", overlay.approval)
+                self.app.processEvents()
+                self.assertEqual(sent_inputs, [{"kind": "approve", "id": 77, "allow": False}])
+            overlay.task_proc = None
+
+            # 2) SettingsDialog handles both 3-arg backwards-compatible calls and 4-arg skills updates.
+            fake_outputs = {
+                ("memory", "list"): ("f-1\t[fact]\tstatus=active\tUser likes Rust\n", ""),
+                ("playbook", "list"): ("morning-check\tv1\tmorning check\n", ""),
+                ("remind", "list", "--json"): ("[]", ""),
+                ("memory", "skills", "--limit", "30"): (
+                    "web-catalog-flow\t[web]\tconf=90\ttransfers=2\tsuccesses=3\tWeb catalog search\tInspect DOM then act\n",
+                    "",
+                ),
+            }
+
+            def fake_jean(args, **_kwargs):
+                key = tuple(args[1:])
+                return fake_outputs.get(key, ("", ""))
+
+            with mock.patch.object(overlay, "_jean", side_effect=fake_jean):
+                overlay.show_settings()
+                dlg = overlay.settings_dialog
+                dlg._populate_memory_lists(
+                    [("f-1", "User likes Rust")],
+                    [("morning-check", "morning-check · v1")],
+                    [],
+                )
+                self.assertEqual(dlg.skills_btn.text(), "Skills (0)")
+                self.assertIn("0 skills", dlg.memory_status.text())
+
+                dlg._populate_memory_lists(
+                    [("f-1", "User likes Rust")],
+                    [("morning-check", "morning-check · v1")],
+                    [("rem-1", "[timer] Tea (rem-1)")],
+                    [("web-catalog-flow", "[web] Search & inspect dynamic item (conf=90, transfers=1)")],
+                )
+                self.assertEqual(dlg.skills_btn.text(), "Skills (1)")
+                self.assertIn("1 skill", dlg.memory_status.text())
+                self.assertEqual(len(dlg._skills), 1)
+                dlg.close()
+                self.app.processEvents()
+
+                # 3) load_settings_structured_memory parses skills tab-output and handles forget_skill_by_slug.
+                captured = []
+                done = JEAN_DESKTOP.threading.Event()
+
+                def on_loaded(mems, pbs, rems, skills):
+                    captured.append((mems, pbs, rems, skills))
+                    done.set()
+
+                overlay.load_settings_structured_memory(on_loaded)
+                self.assertTrue(done.wait(timeout=3.0), "load_settings_structured_memory timed out")
+                self.assertEqual(len(captured), 1)
+                self.assertEqual(len(captured[0][3]), 1)
+                self.assertEqual(captured[0][3][0][0], "web-catalog-flow")
+                self.assertIn("[web] Web catalog search", captured[0][3][0][1])
+
+            with mock.patch.object(overlay, "_jean", return_value=("forgotten skill web-catalog-flow\n", "")) as jean_mock:
+                msg, ok = overlay.forget_skill_by_slug("web-catalog-flow")
+                self.assertTrue(ok)
+                self.assertIn("forgotten skill", msg)
+                self.assertEqual(jean_mock.call_args[0][0][1:], ["memory", "forget-skill", "--", "web-catalog-flow"])
+        finally:
+            overlay.close()
+            self.app.processEvents()
+
+        # 4) Verify class Reactor in jean-desktop.py still has zero git modifications.
+        diff_res = subprocess.run(
+            ["git", "diff", "-U0", "--", "tools/jean-desktop/jean-desktop.py"],
+            cwd=JEAN_DESKTOP.ROOT, capture_output=True, text=True, timeout=10,
+        )
+        for line in diff_res.stdout.splitlines():
+            if line.startswith("@@ "):
+                old_hdr = line.split(" ")[1]
+                start = int(old_hdr[1:].split(",")[0])
+                count = int(old_hdr[1:].split(",")[1]) if "," in old_hdr else 1
+                end = start + max(count, 1) - 1
+                self.assertTrue(
+                    end < 378 or start > 556,
+                    f"Reactor animation lines 378..556 must never be touched (saw hunk {line})",
+                )
 
 
     def test_23_simple_mode_keeps_the_ring_and_hides_the_extra_controls(self):
@@ -984,8 +1635,11 @@ class DesktopRegressionTests(unittest.TestCase):
                     self.app.processEvents()
                     self.assertFalse(overlay.reactor.isHidden())
                     self.assertFalse(overlay.mode_btn.isHidden())
+                    overlay.toggle_mode()
+                    self.assertEqual(overlay.mode, "task")
                     self.assertFalse(overlay.more_button.isHidden())
                     overlay.set_experience("simple")
+                    self.assertEqual(overlay.mode, "smart")
                     self.app.processEvents()
                     self.assertTrue(overlay.mode_btn.isHidden())
                     self.assertFalse(overlay.reactor.isHidden())
@@ -1006,7 +1660,11 @@ class DesktopRegressionTests(unittest.TestCase):
                 return QSettings(str(ini_path), QSettings.Format.IniFormat)
 
             try:
-                with mock.patch.object(JEAN_DESKTOP, "QSettings", side_effect=make_settings):
+                # A background status process can hold the temporary database open on Windows.
+                with (
+                    mock.patch.object(JEAN_DESKTOP, "QSettings", side_effect=make_settings),
+                    mock.patch.object(JEAN_DESKTOP.Overlay, "refresh"),
+                ):
                     overlay = JEAN_DESKTOP.Overlay()
                     try:
                         overlay.show()
@@ -1061,7 +1719,9 @@ class DesktopRegressionTests(unittest.TestCase):
                     os.environ["JEAN_DATA_DIR"] = previous
 
 
-    def test_25_font_point_size_stays_positive(self):
+    # Font checks do not need background CLI processes holding the temporary database.
+    @mock.patch.object(JEAN_DESKTOP.Overlay, "_jean", return_value=("", ""))
+    def test_25_font_point_size_stays_positive(self, _cli):
         from PyQt6.QtCore import qInstallMessageHandler
         from PyQt6.QtGui import QFont
         from PyQt6.QtWidgets import QWidget
@@ -1233,10 +1893,16 @@ class DesktopRegressionTests(unittest.TestCase):
                     overlay.approval = None
                     overlay.speaking_proc = None
                     overlay.listening = False
+                    def begin_capture(**kwargs):
+                        captured.append(kwargs)
+                        overlay.voice_turn = object()
+
+                    overlay._start_capture = begin_capture
                     with mock.patch.object(overlay, "_speak_async") as speak:
                         overlay._wake_finished(heard, 0)
+                    self.assertEqual(captured, [{"conversational": True}] * 2)
                     self.assertTrue(overlay.voice_session)
-                    speak.assert_called()
+                    speak.assert_not_called()
                     self.assertEqual(overlay.wake_button.text(), "Wake: On")
                 finally:
                     overlay.voice_turn = None

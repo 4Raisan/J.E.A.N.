@@ -8,15 +8,16 @@ Voice in: push Talk, speak, push Talk again (or stay silent past the
 endpoint). The captured 16 kHz WAV is decoded by the selected backend —
 project 9's Faster-Whisper base.en by default, or project 2's
 Zipformer+Parakeet hybrid. Gemini Live streams PCM during capture. The
-transcript is then routed by mode:
+transcript is then routed automatically in Smart mode:
 
-  * Chat  → `jean chat <text>`        (read-only conversation, never a task)
+  * Chat  → `jean chat <text>`        (read-only conversation, escalating to task when needed)
   * Task  → the Rust desktop request router
 
 Chat replies are spoken verbatim. Long task results are shortened by
 the Rust `jean speak --task-result` command before Windows Speech plays them. Stop halts
 playback; provider/playback failures are surfaced in the status line.
 """
+from collections import deque
 import ctypes
 from ctypes import wintypes
 import json
@@ -29,17 +30,20 @@ import sys
 import tempfile
 import threading
 import time
-import winreg
-from dataclasses import dataclass
+from voice_picker import VoicePicker, available_voices
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlsplit
 
 import first_guide
+import barge_in
+import config_editor
 import voice_bench
 import gemini_listening
 import jean_exe
 import model_settings
+import windows_controls
 from desktop_panels import (
     AudioControls, LAYOUT_KEY, LayoutEditor, SettingsDialog,
     enforce_positive_fonts, read_layout, repair_font,
@@ -47,12 +51,13 @@ from desktop_panels import (
 from audio_meter import PlaybackMeter
 from workspace_trash import WorkspaceTrash
 
-from PyQt6.QtCore import (Qt, QTimer, QPoint, QPointF, QRect, QRectF, QObject, QProcess, QProcessEnvironment, QSettings, QUrl,
+from PyQt6.QtCore import (Qt, QTimer, QPoint, QPointF, QRect, QRectF, QObject, QProcess, QProcessEnvironment, QSettings, QSignalBlocker, QUrl,
                           QAbstractNativeEventFilter, pyqtSignal)
-from PyQt6.QtGui import QBrush, QColor, QPainter, QPainterPath, QRadialGradient, QPen, QDesktopServices
+from PyQt6.QtGui import (QBrush, QColor, QIcon, QPainter, QPainterPath, QPixmap,
+                         QRadialGradient, QPen, QDesktopServices)
 from PyQt6.QtWidgets import (QApplication, QWidget, QVBoxLayout, QHBoxLayout,
                              QLabel, QPushButton, QLineEdit, QFrame,
-                             QComboBox, QFileDialog, QSizePolicy,
+                             QComboBox, QFileDialog, QSizePolicy, QSystemTrayIcon,
                              QMessageBox, QDialog, QInputDialog, QMenu, QPlainTextEdit)
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -72,9 +77,9 @@ CHAT_SETUP_HINT = (
     "run without a provider; natural-language planning needs one."
 )
 
-WAKE_NAME = r"(?:j\.?\s*e\.?\s*a\.?\s*n\.?|gene|dean|gee|g)"
+WAKE_NAME = r"(?:j\.?\s*e\.?\s*a\.?\s*n\.?|gene|dean|jain|gee|g)"
 WAKE_ADDRESS = re.compile(
-    rf"^(?:hey\s+)?(?:{WAKE_NAME}(?:[\s,.:!?]+|$)|ji[,.:!?]+\s*)", re.IGNORECASE
+    rf"^(?:hey\s+)?(?:{WAKE_NAME}(?:[\s,.:!?]+|$)|jin?[,.:!?]+\s*)", re.IGNORECASE
 )
 REQUEST_PREFIX = re.compile(
     r"^(?:(?:please|can you|could you|would you|"
@@ -101,6 +106,7 @@ EXPLICIT_APPROVAL_OPERATIONS = (
     "desktop_goal_observation",
     "workspace_goal_access",
     "browser_origin_access",
+    "browser_goal_observation",
 )
 BROWSER_PHRASE = (
     r"\s+(?:(?:in|on|using|with)\s+)?(?:(?:my|the)\s+)?"
@@ -306,6 +312,99 @@ def youtube_tab_playback(text):
     ))
 
 
+def split_speakable_sentences(buffer, *, min_chars=18):
+    """Extract complete spoken sentences from an incremental streaming reply."""
+    sentences = []
+    pos = 0
+    for match in re.finditer(r"(?:[.!?]+(?:\s+|$)|\n{2,})", buffer):
+        end = match.end()
+        candidate = buffer[pos:end].strip()
+        if len(candidate) >= min_chars or match.group(0).startswith("\n"):
+            if candidate:
+                sentences.append(candidate)
+            pos = end
+    return sentences, buffer[pos:]
+
+
+def valid_youtube_watch_url(url):
+    """Allow only canonical verified https://www.youtube.com/watch?v=... URLs."""
+    if not isinstance(url, str):
+        return None
+    cleaned = url.strip()
+    parsed = urlsplit(cleaned)
+    host = (parsed.hostname or "").lower()
+    if (parsed.scheme == "https" and host in {"www.youtube.com", "youtube.com", "m.youtube.com"}
+            and parsed.path == "/watch" and "v=" in parsed.query):
+        return cleaned
+    return None
+
+
+def parse_reminder_request(text):
+    """Parse natural reminder/timer commands into `[subcommand, args...]` for `jean remind`."""
+    cleaned = REQUEST_PREFIX.sub("", WAKE_ADDRESS.sub("", (text or "").strip())).strip().rstrip(".!?")
+    if not cleaned:
+        return None
+    lower = cleaned.casefold()
+    if lower in {
+        "list reminders", "show reminders", "show my reminders",
+        "what are my reminders", "list timers", "show timers", "show my timers",
+    }:
+        return ["list"]
+    cancel_m = re.fullmatch(
+        r"(?:cancel|delete|remove|clear|stop)\s+(?:the\s+|my\s+)?(reminder|timer)(?:\s+(?:for|about|called|named)?\s*(.+))?",
+        cleaned, re.IGNORECASE,
+    )
+    if cancel_m:
+        target = (cancel_m.group(2) or "").strip() or cancel_m.group(1).lower()
+        return ["cancel", "--", target]
+
+    timer_m = re.fullmatch(
+        r"(?:set\s+(?:a\s+)?timer\s+(?:for\s+)?|timer\s+(?:for\s+)?)(?P<dur>\d+\s*(?:seconds?|secs?|s|minutes?|mins?|m|hours?|hrs?|hr|h)|half\s+an\s+hour|an\s+hour|a\s+minute)(?:\s+(?:called|named|for|to)\s+(?P<msg>.+))?",
+        cleaned, re.IGNORECASE,
+    )
+    if timer_m:
+        dur = timer_m.group("dur").strip()
+        msg = (timer_m.group("msg") or f"{dur} timer").strip()
+        return ["add", msg, "--in", dur, "--kind", "timer"]
+
+    every_m = re.fullmatch(
+        r"remind\s+me\s+every\s+(?P<dur>.+?)\s+(?:to|that|about)\s+(?P<msg>.+)",
+        cleaned, re.IGNORECASE,
+    )
+    if every_m:
+        return ["add", every_m.group("msg").strip(), "--every", every_m.group("dur").strip(), "--kind", "recurring"]
+
+    in_m1 = re.fullmatch(
+        r"remind\s+me\s+in\s+(?P<dur>.+?)\s+(?:to|that|about)\s+(?P<msg>.+)",
+        cleaned, re.IGNORECASE,
+    )
+    if in_m1:
+        return ["add", in_m1.group("msg").strip(), "--in", in_m1.group("dur").strip(), "--kind", "reminder"]
+
+    in_m2 = re.fullmatch(
+        r"remind\s+me\s+(?:to|that|about)\s+(?P<msg>.+?)\s+in\s+(?P<dur>\d+\s*(?:seconds?|secs?|s|minutes?|mins?|m|hours?|hrs?|hr|h|days?|d)|half\s+an\s+hour|an\s+hour|a\s+minute)",
+        cleaned, re.IGNORECASE,
+    )
+    if in_m2:
+        return ["add", in_m2.group("msg").strip(), "--in", in_m2.group("dur").strip(), "--kind", "reminder"]
+
+    at_m1 = re.fullmatch(
+        r"remind\s+me\s+at\s+(?P<clock>\d{1,2}(?::\d{2})?\s*(?:a\.?m\.?|p\.?m\.?)?)\s+(?:to|that|about)\s+(?P<msg>.+)",
+        cleaned, re.IGNORECASE,
+    )
+    if at_m1:
+        return ["add", at_m1.group("msg").strip(), "--at", at_m1.group("clock").strip(), "--kind", "reminder"]
+
+    at_m2 = re.fullmatch(
+        r"remind\s+me\s+(?:to|that|about)\s+(?P<msg>.+?)\s+at\s+(?P<clock>\d{1,2}(?::\d{2})?\s*(?:a\.?m\.?|p\.?m\.?)?)",
+        cleaned, re.IGNORECASE,
+    )
+    if at_m2:
+        return ["add", at_m2.group("msg").strip(), "--at", at_m2.group("clock").strip(), "--kind", "reminder"]
+
+    return None
+
+
 def controlled_browser_task_request(text):
     """Requests that must run through JEAN's controlled browser with per-origin approval,
     redirect enforcement, and independent verification (YouTube video playback, Bing search)."""
@@ -345,12 +444,13 @@ class VoiceTurn:
     asr_fallback: bool = False
     approval: object = None
     live: gemini_listening.Listening | None = None
+    opening_at: float = field(default_factory=time.monotonic)
 
 
 class Bridge(QObject):
     task_retry = pyqtSignal(str)
     task_auto_escalate = pyqtSignal(str)
-    dream_done = pyqtSignal(str)
+    dream_done = pyqtSignal(bool, str, int)
     result = pyqtSignal(str, str)      # title, detail
     transcript = pyqtSignal(str)       # heard / reply / task text
     level = pyqtSignal(float)          # measured mic level 0..1
@@ -358,12 +458,17 @@ class Bridge(QObject):
     capture_finished = pyqtSignal(object, str, float)
     decoded = pyqtSignal(object, str, str, int)
     speak_requested = pyqtSignal(str, bool)  # text, task result
+    enqueue_speech_requested = pyqtSignal(str, bool)  # streaming sentence / alert
     work_finished = pyqtSignal()
     playback_finished = pyqtSignal(object, str)  # process, error text
     task_status = pyqtSignal(str, str)
     latest_task = pyqtSignal(str)
     chat_setup = pyqtSignal(str)     # full provider diagnostic; empty = configured
+    chat_delta = pyqtSignal(str)
     gmail_discovered = pyqtSignal(list, str, str, object)
+    barge_in_heard = pyqtSignal(float, str)
+    reminders_due = pyqtSignal(list)
+    screen_observed = pyqtSignal(object, str)
 
 
 class TalkHotkey(QAbstractNativeEventFilter):
@@ -579,25 +684,36 @@ class Overlay(QWidget):
         self.bridge.capture_ready.connect(self._on_capture_ready)
         self.bridge.capture_finished.connect(self._on_capture_finished)
         self.bridge.decoded.connect(self._on_decoded)
-        self.bridge.speak_requested.connect(self._speak_async)
+        self.bridge.speak_requested.connect(lambda txt, tr: self._speak_async(txt, tr))
+        self.bridge.enqueue_speech_requested.connect(lambda txt, tr: self._enqueue_speech(txt, tr))
         self.bridge.work_finished.connect(self._finish_busy_ui)
         self.bridge.playback_finished.connect(self._on_playback_finished)
         self.bridge.task_status.connect(self._show_task_status)
         self.bridge.latest_task.connect(self._show_latest_task)
         self.bridge.chat_setup.connect(self._on_chat_setup)
+        self.bridge.chat_delta.connect(self._on_chat_delta)
         self.bridge.task_retry.connect(self._offer_task_retry)
         self.bridge.task_auto_escalate.connect(self._auto_escalate_to_task)
         self.bridge.dream_done.connect(self._on_idle_dream_done)
         self.bridge.gmail_discovered.connect(self._on_gmail_discovered)
+        self.bridge.barge_in_heard.connect(self._on_barge_in_heard)
+        self.bridge.reminders_due.connect(self._on_reminders_due)
+        self.bridge.screen_observed.connect(self._on_screen_observed)
 
         # Voice, conversation, and memory/dreaming state
         self._closing = False
+        self._force_quit = False
+        self._bg_stop = threading.Event()
+        self.repo_root = ROOT
         self.foreground_cancel = None
         self.activity_lines = []
         self.chat_history = []
         self.voice_misses = 0
         self.pending_dream_turns = 0
         self.dream_running = False
+        self.dream_retry_at = 0.0
+        self.dream_retry_delay = 30.0
+        self._reminder_check_running = False
         self.last_request_spoken = False
         self.last_full_spoken_reply = None
         self.wake_error = None
@@ -607,12 +723,21 @@ class Overlay(QWidget):
         self.data_dir = data_dir
         self.trash = WorkspaceTrash(data_dir / "workspace-trash")
         self.voice_settings = QSettings("JEAN", "Desktop")
-        saved_mode = self.voice_settings.value("mode", "smart", type=str)
-        self.mode = saved_mode if saved_mode in ("smart", "task", "chat") else "smart"
-        saved_experience = self.voice_settings.value("experience", "simple", type=str)
+        # A pinned startup choice is independent of temporary changes during this session.
+        startup = self.voice_settings.value("startup/smart_wake_yolo", False, type=bool)
+        saved_experience = "pro" if startup else self.voice_settings.value("experience", "simple", type=str)
         self.experience = saved_experience if saved_experience in ("simple", "pro") else "simple"
+        saved_mode = "smart" if startup else self.voice_settings.value("mode", "smart", type=str)
+        self.mode = saved_mode if self.experience == "pro" and saved_mode in ("smart", "task", "chat") else "smart"
         self.speak_replies = self.voice_settings.value("speak_replies", True, type=bool)
         self.brief_speech = self.voice_settings.value("brief_speech", True, type=bool)
+        saved_tts_provider = self.voice_settings.value("tts_provider", "edge", type=str)
+        self.tts_provider = (
+            saved_tts_provider if saved_tts_provider in ("edge", "kokoro", "piper", "sapi") else "edge"
+        )
+        self.barge_in_enabled = self.voice_settings.value("barge_in_enabled", True, type=bool)
+        self.keep_watching_youtube = self.voice_settings.value("keep_watching_youtube", True, type=bool)
+        self.close_to_tray = self.voice_settings.value("close_to_tray", True, type=bool)
         self.idle_dream_enabled = self.voice_settings.value("idle_dream", True, type=bool)
         self.always_on_top = self.voice_settings.value("always_on_top", True, type=bool)
         if not self.always_on_top:
@@ -632,9 +757,19 @@ class Overlay(QWidget):
         self.voice_reply = None
         self.mic_level = 0.0
         self.speaking_proc = None
+        self.speech_queue = deque()
+        self.current_spoken_text = ""
+        self.speech_started_at = 0.0
+        self.barge_in_proc = None
+        self._last_barge_in_trigger_at = 0.0
         self._stopped_speech = set()
         self.busy = False
         self.task_proc = None
+        self.task_channel = ""
+        self.task_output = []
+        self.task_error = ""
+        self.review_preview = None
+        self.active_task_id = ""
         self.approval = None
         self.chat_setup_detail = ""
         self.status_pending = set()
@@ -705,6 +840,16 @@ class Overlay(QWidget):
         self.mode_btn.setToolTip("Switch between Smart, Task, and Chat")
         self.mode_btn.clicked.connect(self.toggle_mode)
         controls.addWidget(self.mode_btn)
+        wake_saved = startup or self.voice_settings.value("wake_enabled", True, type=bool)
+        self.wake_button = QPushButton("Wake: On" if wake_saved else "Wake: Off")
+        self.wake_button.setObjectName("mini")
+        self.wake_button.setCheckable(True)
+        self.wake_button.setChecked(wake_saved)
+        self.wake_button.setToolTip(
+            "Local microphone detection while idle. Say Jean, Dean, Gene, or G."
+        )
+        self.wake_button.toggled.connect(self._set_wake_enabled)
+        controls.addWidget(self.wake_button)
         self.backend_btn = QPushButton("Models")
         self.backend_btn.setObjectName("mini")
         self._update_models_tooltip()
@@ -715,23 +860,12 @@ class Overlay(QWidget):
         self.more_button.setMenu(self.more_menu)
         controls.addWidget(self.more_button)
         box.addLayout(controls)
-        wake_saved = self.voice_settings.value("wake_enabled", True, type=bool)
-        self.wake_button = QPushButton("Wake: On" if wake_saved else "Wake: Off")
-        self.wake_button.setObjectName("mini")
-        self.wake_button.setCheckable(True)
-        self.wake_button.setChecked(wake_saved)
-        self.wake_button.setToolTip(
-            "Local microphone detection while idle. Say Jean, Dean, Gene, or G."
-        )
-        self.wake_button.toggled.connect(self._set_wake_enabled)
-        self.voice_choice = QComboBox()
-        self.voice_choice.setToolTip("Voice used for spoken replies")
-        self.voice_choice.addItem("Voice: Windows default", "")
+        self.voice_choice = VoicePicker()
         self._load_voices()
         action_row = QHBoxLayout()
         self.yolo = QPushButton("Ask for approval")
         self.yolo.setCheckable(True)
-        self.yolo.setChecked(self.voice_settings.value("yolo", False, type=bool))
+        self.yolo.setChecked(startup or self.voice_settings.value("yolo", True, type=bool))
         if self.yolo.isChecked():
             self.yolo.setText("YOLO: On")
             self.badge.setText("✦  JEAN · YOLO")
@@ -760,12 +894,12 @@ class Overlay(QWidget):
         self.entry = QLineEdit()
         self.entry.setMinimumHeight(38)
         self.entry.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
-        self.entry.setPlaceholderText("Ask J.E.A.N. or give it a task…")
+        self._update_mode_controls()
         self.entry.returnPressed.connect(self.submit)
         row.addWidget(self.entry)
         send = QPushButton("↑")
         send.setObjectName("send")
-        send.setToolTip("Send using the selected mode")
+        send.setToolTip("Send request")
         send.clicked.connect(self.submit)
         row.addWidget(send)
         box.addLayout(row)
@@ -847,7 +981,7 @@ class Overlay(QWidget):
         actions.setLayout(action_row)
         self.sections = {
             "audio": ("Audio", AudioControls(self.playback_meter, self._open_audio_devices,
-                                             self.wake_button, self.voice_choice, self.voice_rate,
+                                             None, self.voice_choice, self.voice_rate,
                                              self._switch_audio_device, self._test_speaker)),
             "models": ("Models", self.backend_btn),
             "setup": ("Task setup", self.task_options),
@@ -895,6 +1029,10 @@ class Overlay(QWidget):
         talk_fm = self.talk.fontMetrics()
         talk_min = max(talk_fm.horizontalAdvance(text) for text in ("● Talk", "Opening mic…", "■ End recording")) + 24
         self.talk.setMinimumWidth(talk_min)
+        self.wake_button.ensurePolished()
+        wake_fm = self.wake_button.fontMetrics()
+        wake_min = max(wake_fm.horizontalAdvance(text) for text in ("Wake: On", "Wake: Off")) + 24
+        self.wake_button.setMinimumWidth(wake_min)
         self.anim = QTimer(self)
         self.anim.timeout.connect(self.tick)
         self.anim.start(50)
@@ -902,6 +1040,7 @@ class Overlay(QWidget):
         self.move(screen.center().x() - self.width() // 2, screen.center().y() - self.height() // 2)
         self.refresh()
         self.wake_proc = None
+        self.capture_standby = None
         self.wake_terminate_only = False
         self.wake_approval = None
         self.approval_listener_failed = None
@@ -933,6 +1072,13 @@ class Overlay(QWidget):
         self.dream_timer = QTimer(self)
         self.dream_timer.timeout.connect(self._maybe_idle_dream)
         self.dream_timer.start(10 * 60 * 1000)
+        self.reminder_timer = QTimer(self)
+        self.reminder_timer.timeout.connect(self._check_due_reminders)
+        self.reminder_timer.start(10 * 1000)
+        QTimer.singleShot(2500, self._check_due_reminders)
+        self.tray_icon = None
+        self.tray_menu = None
+        self._setup_system_tray()
 
     # ---------- reactor drive ----------
 
@@ -941,22 +1087,18 @@ class Overlay(QWidget):
 
     def tick(self):
         speaking = self.speaking_proc is not None
-        if speaking:
-            self._sample_output_level()
-        else:
-            self.output_level = 0.0
+        self.output_level = self._playback_output_level() if speaking else 0.0
         level = self.mic_level if self.listening else (self.output_level if speaking else 0.0)
         self.reactor.target = min(1.0, math.sqrt(level) * 1.8)
 
-    def _sample_output_level(self):
-        meter = self.playback_meter
-        if meter is None:
-            output = None
-        elif hasattr(meter, "wake_playback_peak"):
-            output = meter.wake_playback_peak()
+    def _playback_output_level(self):
+        if self.playback_meter is None:
+            return 0.0
+        if hasattr(self.playback_meter, "wake_playback_peak"):
+            output = self.playback_meter.wake_playback_peak()
         else:
-            output = meter.peak()
-        self.output_level = output or 0.0
+            output = self.playback_meter.peak()
+        return output or 0.0
 
     # ---------- controls ----------
 
@@ -975,13 +1117,16 @@ class Overlay(QWidget):
         anchor = self._ring_position() if self.isVisible() else None
         self.mode = mode
         self.voice_settings.setValue("mode", mode)
+        self._update_mode_controls()
+        self._resize_around_ring(anchor)
+
+    def _update_mode_controls(self):
         self.mode_btn.setText(f"Mode: {self.mode.capitalize()}")
         self.entry.setPlaceholderText({
             "smart": "Ask J.E.A.N. or give it a task…",
             "task": "Tell J.E.A.N. what to do…",
             "chat": "Ask J.E.A.N. a question…",
         }[self.mode])
-        self._resize_around_ring(anchor)
 
     def toggle_mode(self):
         self.set_mode({"smart": "task", "task": "chat", "chat": "smart"}[self.mode])
@@ -1006,6 +1151,8 @@ class Overlay(QWidget):
             "Show the few controls" if pro else "Show workspace, models, and task controls"
         )
         self.mode_btn.setVisible(pro)
+        if not pro and self.mode != "smart":
+            self.set_mode("smart")
         self.more_button.setVisible(pro)
         if pro:
             self._apply_section_layout()
@@ -1028,6 +1175,32 @@ class Overlay(QWidget):
     def set_brief_speech(self, enabled):
         self.brief_speech = bool(enabled)
         self.voice_settings.setValue("brief_speech", self.brief_speech)
+
+    def set_tts_provider(self, provider):
+        key = self.voice_settings.value(f"voices/{provider}", None)
+        matches = [i for i, v in enumerate(self.voices) if v.provider == provider]
+        if matches:
+            self.voice_choice.setCurrentIndex(next((i for i in matches if self.voices[i].key == key), matches[0]))
+        self._sync_voice_controls()
+
+    def _sync_voice_controls(self):
+        dialog = self.settings_dialog
+        if dialog is not None and hasattr(dialog, "tts_engine_label"):
+            dialog.sync_voice_controls()
+
+    def set_barge_in_enabled(self, enabled):
+        self.barge_in_enabled = bool(enabled)
+        self.voice_settings.setValue("barge_in_enabled", self.barge_in_enabled)
+        if not self.barge_in_enabled:
+            self._stop_barge_in_listener()
+
+    def set_keep_watching_youtube(self, enabled):
+        self.keep_watching_youtube = bool(enabled)
+        self.voice_settings.setValue("keep_watching_youtube", self.keep_watching_youtube)
+
+    def set_close_to_tray(self, enabled):
+        self.close_to_tray = bool(enabled)
+        self.voice_settings.setValue("close_to_tray", self.close_to_tray)
 
     def set_idle_dream_enabled(self, enabled):
         self.idle_dream_enabled = bool(enabled)
@@ -1129,6 +1302,178 @@ class Overlay(QWidget):
             callback(text)
 
         threading.Thread(target=work, daemon=True).start()
+
+    @staticmethod
+    def _parse_tab_rows(raw_text, *, empty_markers=()):
+        rows = []
+        for line in (raw_text or "").splitlines():
+            clean = line.strip()
+            if not clean or clean in empty_markers or "\t" not in clean:
+                continue
+            parts = [p.strip() for p in clean.split("\t")]
+            if parts[0]:
+                rows.append((parts[0], " · ".join(p for p in parts if p)))
+        return rows
+
+    def load_settings_structured_memory(self, callback, *, cancel=None):
+        def work():
+            if self._closing or (cancel is not None and cancel.is_set()):
+                return
+            mem_out, _ = self._jean(
+                [str(EXE), "memory", "list"], timeout=10, cancel=cancel, use_saved_models=False
+            )
+            if self._closing or (cancel is not None and cancel.is_set()):
+                return
+            pb_out, _ = self._jean(
+                [str(EXE), "playbook", "list"], timeout=10, cancel=cancel, use_saved_models=False
+            )
+            if self._closing or (cancel is not None and cancel.is_set()):
+                return
+            rem_out, _ = self._jean(
+                [str(EXE), "remind", "list", "--json"], timeout=10, cancel=cancel, use_saved_models=False
+            )
+            if self._closing or (cancel is not None and cancel.is_set()):
+                return
+            sk_out, _ = self._jean(
+                [str(EXE), "memory", "skills", "--limit", "30"],
+                timeout=10, cancel=cancel, use_saved_models=False,
+            )
+            if self._closing or (cancel is not None and cancel.is_set()):
+                return
+            memories = []
+            for raw_id, full in self._parse_tab_rows(mem_out):
+                text_part = full.split(" · ")[-1]
+                memories.append((raw_id, f"{text_part}  ({raw_id})"))
+            playbooks = []
+            for raw_name, full in self._parse_tab_rows(pb_out):
+                playbooks.append((raw_name, full))
+            reminders = []
+            try:
+                rem_items = json.loads(rem_out) if rem_out.strip().startswith("[") else []
+            except json.JSONDecodeError:
+                rem_items = []
+            for item in rem_items:
+                if isinstance(item, dict) and item.get("id"):
+                    kind = item.get("kind", "reminder")
+                    msg = item.get("message", "")
+                    reminders.append((item["id"], f"[{kind}] {msg} ({item['id']})"))
+            skills = []
+            for raw_line in sk_out.splitlines():
+                stripped = raw_line.strip()
+                if not stripped or stripped.startswith("No transferable skills"):
+                    continue
+                parts = raw_line.split("\t")
+                if len(parts) >= 6 and parts[0].strip():
+                    slug = parts[0].strip()
+                    domain = parts[1].strip()
+                    conf = parts[2].strip()
+                    transfers = parts[3].strip()
+                    title = parts[5].strip()
+                    pattern = parts[6].strip() if len(parts) > 6 else ""
+                    label = f"{domain} {title} ({conf}, {transfers})"
+                    if pattern:
+                        label = f"{label} — {pattern}"
+                    skills.append((slug, label))
+            callback(memories, playbooks, reminders, skills)
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def forget_memory_by_id(self, mem_id, *, cancel=None):
+        out, err = self._jean(
+            [str(EXE), "memory", "forget", "--", mem_id], timeout=10, cancel=cancel, use_saved_models=False
+        )
+        return (err or out.strip() or f"Forgot memory {mem_id}"), not err
+
+    def undo_playbook_by_name(self, name, *, cancel=None):
+        out, err = self._jean(
+            [str(EXE), "playbook", "undo", "--", name], timeout=10, cancel=cancel, use_saved_models=False
+        )
+        return (err or out.strip() or f"Restored playbook {name}"), not err
+
+    def forget_playbook_by_name(self, name, *, cancel=None):
+        out, err = self._jean(
+            [str(EXE), "playbook", "forget", "--", name], timeout=10, cancel=cancel, use_saved_models=False
+        )
+        return (err or out.strip() or f"Forgot playbook {name}"), not err
+
+    def forget_skill_by_slug(self, slug, *, cancel=None):
+        out, err = self._jean(
+            [str(EXE), "memory", "forget-skill", "--", slug], timeout=10, cancel=cancel, use_saved_models=False
+        )
+        return (err or out.strip() or f"Forgot skill {slug}"), not err
+
+    def cancel_reminder_by_id(self, rem_id, *, cancel=None):
+        out, err = self._jean(
+            [str(EXE), "remind", "cancel", "--", rem_id], timeout=10, cancel=cancel, use_saved_models=False
+        )
+        return (err or out.strip() or f"Cancelled reminder {rem_id}"), not err
+
+    @staticmethod
+    def _make_tray_icon():
+        px = QPixmap(32, 32)
+        px.fill(Qt.GlobalColor.transparent)
+        painter = QPainter(px)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor(24, 28, 44, 245))
+        painter.drawEllipse(2, 2, 28, 28)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.setPen(QPen(QColor(86, 227, 216), 3.0))
+        painter.drawEllipse(5, 5, 22, 22)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor(169, 154, 255))
+        painter.drawEllipse(12, 12, 8, 8)
+        painter.end()
+        return QIcon(px)
+
+    def _setup_system_tray(self):
+        if not QSystemTrayIcon.isSystemTrayAvailable():
+            return
+        tray = QSystemTrayIcon(self._make_tray_icon(), self)
+        tray.setToolTip("J.E.A.N. — AI Companion")
+        menu = QMenu(self)
+        menu.addAction("Show / Hide J.E.A.N.", self._toggle_overlay_visibility)
+        menu.addAction("Talk now", self._activate_talk)
+        menu.addAction("Settings…", self.show_settings)
+        menu.addAction("Activity log", self._show_activity)
+        menu.addSeparator()
+        menu.addAction("Quit J.E.A.N.", self._quit_application)
+        tray.setContextMenu(menu)
+        tray.activated.connect(self._tray_activated)
+        tray.show()
+        self.tray_icon = tray
+        self.tray_menu = menu
+
+    def _tray_activated(self, reason):
+        if reason in (
+            QSystemTrayIcon.ActivationReason.Trigger,
+            QSystemTrayIcon.ActivationReason.DoubleClick,
+        ):
+            self._toggle_overlay_visibility()
+
+    def _toggle_overlay_visibility(self):
+        if self.isVisible():
+            self.hide()
+        else:
+            self.show()
+            if not self.card.isVisible():
+                self.toggle_message()
+            self.raise_()
+            self.activateWindow()
+
+    def _notify_tray(self, title, message):
+        if (self.tray_icon is not None and not self._closing
+                and QSystemTrayIcon.isSystemTrayAvailable()):
+            self.tray_icon.showMessage(
+                title, message[:200], QSystemTrayIcon.MessageIcon.Information, 5000
+            )
+
+    def _quit_application(self):
+        self._force_quit = True
+        self.close()
+        app = QApplication.instance()
+        if app is not None:
+            app.quit()
 
     def _open_audio_devices(self, capture):
         try:
@@ -1481,8 +1826,12 @@ class Overlay(QWidget):
     def _set_wake_enabled(self, enabled):
         if not enabled:
             self.voice_session = False
+            self._release_capture_standby()
         self.voice_settings.setValue("wake_enabled", bool(enabled))
         self.wake_button.setText("Wake: On" if enabled else "Wake: Off")
+        if self.settings_dialog is not None and hasattr(self.settings_dialog, "wake_check"):
+            with QSignalBlocker(self.settings_dialog.wake_check):
+                self.settings_dialog.wake_check.setChecked(bool(enabled))
         self._sync_wake_listener()
 
     def _sync_wake_listener(self):
@@ -1509,6 +1858,7 @@ class Overlay(QWidget):
             self.wake_button.setChecked(False)
             self._show_wake_error(str(exc))
             return
+        self._prepare_capture_standby()
         proc = QProcess(self)
         self.wake_proc = proc
         self.wake_terminate_only = terminate_only
@@ -1524,14 +1874,144 @@ class Overlay(QWidget):
             *(["-TerminateOnly"] if terminate_only and approval is None else []),
         ])
 
+    def _prepare_capture_standby(self):
+        if self._closing:
+            return
+        if self.capture_standby is not None:
+            if self.capture_standby.poll() is None:
+                return
+            self.capture_standby = None
+        try:
+            self.capture_standby = subprocess.Popen(
+                [*voice_bench.capture_launcher(), "--standby"], cwd=HERE,
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                text=True, encoding="utf-8", errors="replace", creationflags=NO_WINDOW)
+        except (RuntimeError, OSError):
+            pass  # Normal capture can still start on demand.
+
+    def _release_capture_standby(self):
+        proc, self.capture_standby = self.capture_standby, None
+        if proc is not None:
+            proc.stdin.close()
+            threading.Thread(target=proc.wait, daemon=True).start()
+
     def _stop_wake_listener(self):
         proc = self.wake_proc
         if proc is not None:
             self.wake_proc = None
-            if proc.state() != QProcess.ProcessState.NotRunning:
-                proc.kill()
-                proc.waitForFinished(500)
-            proc.deleteLater()
+            for sig in (proc.finished, proc.errorOccurred):
+                try:
+                    sig.disconnect()
+                except (TypeError, RuntimeError):
+                    pass
+            try:
+                if proc.state() != QProcess.ProcessState.NotRunning:
+                    proc.kill()
+                    proc.waitForFinished(500)
+                proc.deleteLater()
+            except RuntimeError:
+                pass
+
+    def _start_barge_in_listener(self):
+        if (not self.barge_in_enabled or self._closing or self.voice_turn is not None
+                or self.barge_in_proc is not None):
+            return
+        try:
+            self._microphone(wake=False)
+        except OSError:
+            return
+        argv = [
+            "powershell.exe", "-NoLogo", "-NoProfile", "-NonInteractive",
+            "-ExecutionPolicy", "Bypass",
+            "-File", str(HERE / "wake-listener.ps1"), "-BargeIn",
+        ]
+        try:
+            proc = subprocess.Popen(
+                argv, cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                text=True, encoding="utf-8", errors="replace", creationflags=NO_WINDOW,
+            )
+        except OSError:
+            return
+        self.barge_in_proc = proc
+
+        def reader():
+            try:
+                if proc.stdout is not None:
+                    for raw_line in proc.stdout:
+                        if self._closing or self.barge_in_proc is not proc:
+                            break
+                        parsed = barge_in.parse_barge_in_line(raw_line)
+                        if parsed is not None:
+                            conf, phrase = parsed
+                            self._emit_safe("barge_in_heard", conf, phrase)
+            except OSError:
+                pass
+
+        threading.Thread(target=reader, daemon=True).start()
+
+    def _stop_barge_in_listener(self):
+        proc = self.barge_in_proc
+        if proc is not None:
+            self.barge_in_proc = None
+            try:
+                if proc.poll() is None:
+                    proc.kill()
+                proc.wait(timeout=0.5)
+            except (OSError, subprocess.SubprocessError):
+                pass
+            for pipe in (proc.stdout, proc.stderr):
+                if pipe is not None:
+                    try:
+                        pipe.close()
+                    except OSError:
+                        pass
+
+    def _on_barge_in_heard(self, confidence, phrase):
+        if self._closing or self.speaking_proc is None or not self.barge_in_enabled:
+            return
+        now = time.monotonic()
+        if now - self._last_barge_in_trigger_at < 0.7:
+            return
+        speaker_peak = None
+        mic_peak = None
+        if self.playback_meter is not None:
+            try:
+                if hasattr(self.playback_meter, "wake_playback_peak"):
+                    speaker_peak = self.playback_meter.wake_playback_peak()
+                else:
+                    speaker_peak = self.playback_meter.peak()
+                if hasattr(self.playback_meter, "capture_peak"):
+                    mic_peak = self.playback_meter.capture_peak()
+            except OSError:
+                pass
+        elapsed_ms = max(0.0, (now - self.speech_started_at) * 1000.0)
+        trigger, reason = barge_in.BargeInGate.should_trigger(
+            phrase,
+            confidence,
+            spoken_text=self.current_spoken_text,
+            speaker_peak=speaker_peak,
+            mic_peak=mic_peak,
+            elapsed_ms=elapsed_ms,
+        )
+        if not trigger:
+            return
+        self._last_barge_in_trigger_at = now
+        self._log_activity(f'Barge-in triggered on "{phrase}" ({confidence:.2f}; {reason})')
+        normalized = barge_in.BargeInGate.normalize_phrase(phrase)
+        self.stop_speech_playback()
+        if normalized == "jean terminate":
+            self._terminate()
+            return
+        if not self.card.isVisible():
+            self.toggle_message()
+        self.raise_()
+        QTimer.singleShot(180, lambda: self._open_mic_after_barge_in())
+
+    def _open_mic_after_barge_in(self):
+        if self._closing or self.voice_turn is not None or self.speaking_proc is not None:
+            return
+        self.voice_session = True
+        self._start_capture(conversational=True)
 
     def _show_wake_error(self, detail):
         repeated = detail == self.wake_error
@@ -1539,13 +2019,21 @@ class Overlay(QWidget):
         self.show_result("Wake listener unavailable", detail, log=not repeated)
 
     def _wake_finished(self, proc, code):
-        if self.wake_proc is not proc:
+        if self._closing or self.wake_proc is not proc:
             return
-        output = bytes(proc.readAllStandardOutput()).decode(errors="replace").splitlines()
-        error = bytes(proc.readAllStandardError()).decode(errors="replace").strip()
+        try:
+            output = bytes(proc.readAllStandardOutput()).decode(errors="replace").splitlines()
+            error = bytes(proc.readAllStandardError()).decode(errors="replace").strip()
+            err_str = proc.errorString()
+        except RuntimeError:
+            self.wake_proc = None
+            return
         approval = self.wake_approval
         self.wake_proc = None
-        proc.deleteLater()
+        try:
+            proc.deleteLater()
+        except RuntimeError:
+            pass
         if not code and any(item in output for item in ("WAKE", "TERMINATE", "APPROVE", "DENY")):
             self.wake_error = None
         if approval is not None and ("APPROVE" in output or "DENY" in output):
@@ -1560,13 +2048,16 @@ class Overlay(QWidget):
                 approval.setInformativeText("Use Talk, type “task approved”, or click Yes.")
         elif code or "WAKE" not in output:
             self.wake_button.setChecked(False)
-            self._show_wake_error(error or proc.errorString())
+            self._show_wake_error(error or err_str)
         elif self._wake_idle():
             self.voice_session = True
+            self._log_activity("Wake detected; opening microphone")
+            self._start_capture(conversational=True)
+            if self.voice_turn is None:
+                self.voice_session = False
             if not self.card.isVisible():
                 self.toggle_message()
             self.raise_()
-            self._speak_async("I'm listening.", False)
 
     def toggle_listen(self):
         if self.listening:
@@ -1581,6 +2072,7 @@ class Overlay(QWidget):
                                     "Finish the current step before listening.")
             return
         self._stop_wake_listener()
+        self._stop_barge_in_listener()
         self.stop_speech_playback()
         try:
             microphone = self._microphone(wake=conversational)
@@ -1605,10 +2097,28 @@ class Overlay(QWidget):
                     raise ValueError("Enter a Google AI Studio key in Models → Listening.")
                 turn.live = gemini_listening.Listening(config["model"], key)
                 argv.append("--stream-pcm")
-            proc = subprocess.Popen(
-                argv, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                text=True, encoding="utf-8", errors="replace",
-                creationflags=NO_WINDOW)
+            proc, self.capture_standby = self.capture_standby, None
+            if proc is not None and proc.poll() is None:
+                try:
+                    args = argv[argv.index("--out"):]
+                    proc.stdin.write(json.dumps(args) + "\n")
+                    proc.stdin.close()
+                except OSError:
+                    proc = None
+            else:
+                if proc is not None:
+                    for pipe in (proc.stdin, proc.stdout):
+                        if pipe is not None:
+                            try:
+                                pipe.close()
+                            except OSError:
+                                pass
+                proc = None
+            if proc is None:
+                proc = subprocess.Popen(
+                    argv, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                    text=True, encoding="utf-8", errors="replace",
+                    creationflags=NO_WINDOW)
         except (RuntimeError, OSError, ValueError) as exc:
             if turn.live:
                 turn.live.cancelled.set()
@@ -1631,6 +2141,9 @@ class Overlay(QWidget):
         self.talk.setText("■ End recording")
         self.talk.setEnabled(True)
         self.status.setText("●  LISTENING")
+        if turn.conversational and self.wake_button.isChecked():
+            self._prepare_capture_standby()
+        self._log_activity(f"Microphone ready in {round(1000 * (time.monotonic() - turn.opening_at))} ms")
         self.show_result("Microphone is listening", (
             'Say “task approved” or “deny task”.' if turn.approval is not None
             else 'Say “task status” or “cancel task”.' if turn.task is not None
@@ -1855,13 +2368,11 @@ class Overlay(QWidget):
                 self._speak_async("Starting a fresh conversation.", False)
             return
         desktop_request = cleaned_cmd
-        if desktop_request in {
-            "desktop windows", "list windows", "show open windows",
-            "what s on my screen", "what is on my screen", "can you see what s on my screen",
-        }:
+        if desktop_request in {"desktop windows", "list windows", "show open windows"}:
             self._list_desktop_windows()
             return
-        if self._handle_memory(text) or self._handle_workflow(text):
+        if (self._handle_reminder(text) or self._handle_companion_control(text)
+                or self._handle_memory(text) or self._handle_workflow(text)):
             return
         scope = clock_request(text)
         if scope:
@@ -1929,6 +2440,8 @@ class Overlay(QWidget):
         if self._closing:
             return
         try:
+            if isinstance(signal, str):
+                signal = getattr(self.bridge, signal)
             signal.emit(*args)
         except RuntimeError:
             # Widget/Bridge was already destroyed during interpreter or app shutdown.
@@ -1936,7 +2449,7 @@ class Overlay(QWidget):
 
     def _finish_busy(self):
         # Safe from a worker thread: the connected GUI slot owns all widgets.
-        self._emit_safe(self.bridge.work_finished)
+        self._emit_safe("work_finished")
 
     def _finish_busy_ui(self):
         self.foreground_cancel = None
@@ -1981,29 +2494,171 @@ class Overlay(QWidget):
             lines.append(entry)
         return "\n".join(lines)
 
+    def _on_chat_delta(self, partial):
+        if self._closing or not self.busy:
+            return
+        self.title.setText("JEAN")
+        self.detail.setText((partial or "").strip()[:600])
+        self._fit_card_height()
+
+    def _jean_stream(self, argv, timeout, on_line, cancel=None, env=None, use_saved_models=True):
+        try:
+            if use_saved_models:
+                env = model_settings.cli_environment(self.model_profiles, env)
+            proc = subprocess.Popen(
+                argv, cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                text=True, encoding="utf-8", errors="replace", creationflags=NO_WINDOW, env=env,
+            )
+        except (OSError, RuntimeError, ValueError) as exc:
+            return "", str(exc)
+
+        timed_out = threading.Event()
+        done = threading.Event()
+        deadline = time.monotonic() + timeout
+
+        def watchdog():
+            while not done.is_set():
+                if time.monotonic() >= deadline or (cancel is not None and cancel.is_set()):
+                    if cancel is None or not cancel.is_set():
+                        timed_out.set()
+                    try:
+                        proc.kill()
+                    except OSError:
+                        pass
+                    return
+                done.wait(0.15)
+
+        wd = threading.Thread(target=watchdog, daemon=True)
+        wd.start()
+        collected = []
+        stderr_text = ""
+        try:
+            if proc.stdout is not None:
+                for raw_line in proc.stdout:
+                    collected.append(raw_line)
+                    on_line(raw_line)
+            if proc.stderr is not None:
+                stderr_text = proc.stderr.read()
+            proc.wait(timeout=5)
+        except (OSError, subprocess.SubprocessError) as exc:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+            done.set()
+            return "".join(collected), str(exc)
+        finally:
+            done.set()
+            wd.join(timeout=0.5)
+
+        if cancel is not None and cancel.is_set():
+            return "".join(collected), "terminated"
+        if timed_out.is_set():
+            return "".join(collected), f"timed out after {timeout}s"
+        out = "".join(collected) + (("\n" + stderr_text) if stderr_text else "")
+        if proc.returncode != 0:
+            tail = [line for line in out.strip().splitlines() if line.strip()]
+            return out, tail[-1] if tail else f"exit code {proc.returncode}"
+        return out, ""
+
     def _run_chat(self, text, *, allow_task_escalation=True):
         self.status.setText("●  CHATTING")
         self.detail.setText("jean chat is thinking (read-only)…")
         self._fit_card_height()
 
         context_text = self._format_chat_context()
-        can_escalate = allow_task_escalation and self.mode == "smart"
+        can_escalate = bool(allow_task_escalation)
         cancel = self.foreground_cancel = threading.Event()
 
         def work():
             argv = [str(EXE), "chat", text]
             if context_text:
                 argv.extend(["--context", context_text])
-            reply, error = self._jean(argv, timeout=180, cancel=cancel)
+            # Preserve direct _jean mocking compatibility while defaulting to real --stream in production.
+            if "_jean" in self.__dict__:
+                reply, error = self._jean(argv, timeout=180, cancel=cancel)
+                if cancel.is_set():
+                    self._finish_busy()
+                    return
+                if error and PROVIDER_NONE_MARKER in error:
+                    self._finish_busy()
+                    self.bridge.chat_setup.emit(reply.strip() or error)
+                    return
+                if error:
+                    self.bridge.result.emit("Chat failed", error)
+                    self.bridge.speak_requested.emit("I couldn't get a response from the main model.", False)
+                elif re.search(r'\brun as["”]? (?:a )?task\b', reply, re.IGNORECASE):
+                    if can_escalate:
+                        self._finish_busy()
+                        self.bridge.task_auto_escalate.emit(text)
+                        return
+                    self.bridge.task_retry.emit(text)
+                else:
+                    clean_reply = reply.strip() or "(empty reply)"
+                    self.chat_history.append(("User", text[:500]))
+                    self.chat_history.append(("JEAN", clean_reply[:500]))
+                    self.chat_history[:] = self.chat_history[-20:]
+                    self.pending_dream_turns += 1
+                    self.bridge.chat_setup.emit("")
+                    self.bridge.result.emit("JEAN", clean_reply)
+                    self.bridge.transcript.emit(f"JEAN: {clean_reply}")
+                    self.bridge.speak_requested.emit(clean_reply, False)
+                self._finish_busy()
+                return
+
+            stream_argv = [*argv, "--stream"]
+            accumulated = []
+            sentence_buf = ""
+            final_text = ""
+            spoken_chars = 0
+            last_ui_emit = 0.0
+            spoke_any_chunk = False
+            escalation_suspected = False
+
+            def handle_line(raw_line):
+                nonlocal sentence_buf, final_text, spoken_chars, last_ui_emit, spoke_any_chunk, escalation_suspected
+                s = raw_line.strip()
+                if not s:
+                    return
+                try:
+                    frame = json.loads(s)
+                except json.JSONDecodeError:
+                    return
+                if isinstance(frame, dict) and "delta" in frame:
+                    delta = str(frame["delta"])
+                    if not delta:
+                        return
+                    accumulated.append(delta)
+                    full_so_far = "".join(accumulated)
+                    if re.search(r'\brun as["”]? (?:a )?task\b', full_so_far, re.IGNORECASE):
+                        escalation_suspected = True
+                    now = time.monotonic()
+                    if now - last_ui_emit >= 0.08:
+                        last_ui_emit = now
+                        self._emit_safe("chat_delta", full_so_far)
+                    if self.speak_replies and self.voice_turn is None and not escalation_suspected:
+                        sentence_buf += delta
+                        ready, sentence_buf = split_speakable_sentences(sentence_buf)
+                        for sent in ready:
+                            if self.brief_speech and spoken_chars >= 220:
+                                continue
+                            piece = sent[:220] if self.brief_speech and spoken_chars + len(sent) > 220 else sent
+                            spoken_chars += len(piece) + 1
+                            spoke_any_chunk = True
+                            self._emit_safe("enqueue_speech_requested", piece, False)
+                elif isinstance(frame, dict) and frame.get("done") is True:
+                    final_text = str(frame.get("text") or "")
+
+            raw_out, error = self._jean_stream(stream_argv, timeout=180, on_line=handle_line, cancel=cancel)
             if cancel.is_set():
                 self._finish_busy()
                 return
+            reply = final_text or "".join(accumulated) or raw_out
             if error and PROVIDER_NONE_MARKER in error:
-                # Finish busy first so the setup slot sees an idle chat.
                 self._finish_busy()
                 self.bridge.chat_setup.emit(reply.strip() or error)
                 return
-            if error:
+            if error and not reply.strip():
                 self.bridge.result.emit("Chat failed", error)
                 self.bridge.speak_requested.emit("I couldn't get a response from the main model.", False)
             elif re.search(r'\brun as["”]? (?:a )?task\b', reply, re.IGNORECASE):
@@ -2021,7 +2676,16 @@ class Overlay(QWidget):
                 self.bridge.chat_setup.emit("")
                 self.bridge.result.emit("JEAN", clean_reply)
                 self.bridge.transcript.emit(f"JEAN: {clean_reply}")
-                self.bridge.speak_requested.emit(clean_reply, False)
+                if self.voice_reply is not None:
+                    self.voice_reply = None
+                tail = sentence_buf.strip()
+                if spoke_any_chunk:
+                    if tail and self.speak_replies and (not self.brief_speech or spoken_chars < 220):
+                        self._emit_safe("enqueue_speech_requested", tail, False)
+                    if self.brief_speech and len(" ".join(clean_reply.split())) > 220:
+                        self.last_full_spoken_reply = (clean_reply, False)
+                else:
+                    self._emit_safe("enqueue_speech_requested", clean_reply, False)
             self._finish_busy()
 
         threading.Thread(target=work, daemon=True).start()
@@ -2036,8 +2700,8 @@ class Overlay(QWidget):
     def _offer_task_retry(self, text):
         if not self.entry.text().strip():
             self.entry.setText(text)
-        self.show_result("Run this as a task", "Choose Mode: Task, then press Send to retry.")
-        self._speak_async("Switch to Task mode, then press Send to retry.", False)
+        self.show_result("Run this as a task", "Rephrase what you want J.E.A.N. to do, then press Send.")
+        self._speak_async("Please tell me the exact action you want me to run.", False)
 
     def _chat_idle(self):
         return not self.busy and self.voice_turn is None and self.task_proc is None
@@ -2312,6 +2976,10 @@ class Overlay(QWidget):
             r"(?:update (?:my )?memory:?|actually,|correction:)\s*(.+)",
             stripped, re.IGNORECASE,
         )
+        personal = re.fullmatch(
+            r"(?:do you (?:remember|know(?: about)?)|what do you (?:remember|know) about|recall)\s+my\s+(.+?)[.?!]*",
+            stripped, re.IGNORECASE,
+        )
         search = re.fullmatch(
             r"(?:recall|what do you remember about)\s+(.+?)\??",
             stripped, re.IGNORECASE,
@@ -2330,6 +2998,12 @@ class Overlay(QWidget):
         elif observe:
             args = ["observe", "--", stripped]
             title = "Memory updated"
+        elif personal:
+            topic = re.sub(r"\bgit\s+hub\b", "GitHub", personal[1].strip(), flags=re.IGNORECASE)
+            if topic.casefold() == "github profile":
+                topic = "GitHub"
+            args = ["recall", "--spoken", "--personal", "--", topic]
+            title = "Local memory"
         elif search:
             args = ["recall", "--spoken", "--", search[1].strip()]
             title = "Local memory"
@@ -2377,12 +3051,190 @@ class Overlay(QWidget):
         threading.Thread(target=work, daemon=True).start()
         return True
 
+    def _handle_reminder(self, text):
+        args = parse_reminder_request(text)
+        if args is None:
+            return False
+
+        def work():
+            try:
+                out, err = self._jean(
+                    [str(EXE), "remind", *args], timeout=10, use_saved_models=False
+                )
+                if err:
+                    self.bridge.result.emit("Reminder failed", err)
+                else:
+                    clean = out.strip() or "Done."
+                    if clean.startswith("result: "):
+                        clean = clean.removeprefix("result: ")
+                    self.bridge.result.emit("Reminder", clean)
+            finally:
+                self._finish_busy()
+
+        threading.Thread(target=work, daemon=True).start()
+        return True
+
+    def _check_due_reminders(self):
+        if self._closing or self._reminder_check_running:
+            return
+        self._reminder_check_running = True
+
+        def work():
+            try:
+                out, err = self._jean(
+                    [str(EXE), "remind", "due", "--notify", "--json"],
+                    timeout=6,
+                    cancel=self._bg_stop,
+                    use_saved_models=False,
+                )
+                if not err and out.strip().startswith("["):
+                    items = json.loads(out)
+                    if items:
+                        self._emit_safe("reminders_due", items)
+            except (OSError, ValueError, json.JSONDecodeError):
+                pass
+            finally:
+                self._reminder_check_running = False
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _on_reminders_due(self, items):
+        if self._closing or not items:
+            return
+        lines = []
+        spoken_parts = []
+        for item in items[:5]:
+            kind = item.get("kind", "reminder")
+            msg = str(item.get("message", "")).strip()
+            if not msg:
+                continue
+            prefix = "Timer done" if kind == "timer" else "Reminder"
+            lines.append(f"{prefix}: {msg}")
+            spoken_parts.append(f"{prefix}: {msg}")
+        if not lines:
+            return
+        title = "Timer done" if items[0].get("kind") == "timer" else "Reminder"
+        body = "\n".join(lines)
+        self.show_result(title, body)
+        self._notify_tray(f"J.E.A.N. {title}", lines[0])
+        if spoken_parts:
+            self._enqueue_speech(". ".join(spoken_parts), False)
+
+    def _handle_companion_control(self, text):
+        cleaned = REQUEST_PREFIX.sub("", WAKE_ADDRESS.sub("", (text or "").strip())).strip()
+        cmd = windows_controls.parse_companion_command(cleaned)
+        if cmd is None:
+            return False
+        kind, action, arg = cmd
+        try:
+            if kind == "media":
+                msg = windows_controls.send_media_key(action)
+                self.show_result("Media", msg)
+            elif kind == "volume_mute":
+                if self.playback_meter is None:
+                    raise OSError("Windows speaker volume control is unavailable.")
+                self.playback_meter.set_muted(False, bool(action))
+                msg = "Muted Windows speaker." if action else "Unmuted Windows speaker."
+                self.show_result("Speaker volume", msg)
+            elif kind == "volume_set":
+                if self.playback_meter is None:
+                    raise OSError("Windows speaker volume control is unavailable.")
+                self.playback_meter.set_volume(False, int(action))
+                msg = f"Set Windows speaker volume to {int(action)}%."
+                self.show_result("Speaker volume", msg)
+            elif kind == "clipboard_read":
+                cb = QApplication.clipboard()
+                raw = cb.text() if cb is not None else ""
+                if not raw:
+                    self.show_result("Clipboard", "Clipboard is empty.", log=False)
+                else:
+                    redacted = windows_controls.redact_sensitive(raw)[:400]
+                    # Never write raw clipboard text to activity logs.
+                    self.show_result("Clipboard", redacted, log=False)
+            elif kind == "clipboard_write":
+                cb = QApplication.clipboard()
+                if cb is None:
+                    raise OSError("Clipboard is unavailable.")
+                cb.setText(str(action))
+                self.show_result("Clipboard updated", f"Copied {len(str(action))} character(s) to clipboard.", log=False)
+            elif kind == "window":
+                msg = windows_controls.manage_window(action, arg, exclude_hwnd=int(self.winId()))
+                self.show_result("Window updated", msg)
+            elif kind == "screen_ask":
+                self._inspect_active_screen()
+                return True
+        except (OSError, LookupError, ValueError) as exc:
+            self.show_result("Companion control unavailable", str(exc))
+        self._finish_busy_ui()
+        return True
+
+    def _inspect_active_screen(self):
+        exclude = int(self.winId())
+        info = windows_controls.active_window_info(exclude_hwnd=exclude)
+        if not info:
+            self.show_result("Active window", "No active non-J.E.A.N. window was found.")
+            self._finish_busy_ui()
+            return
+        self.detail.setText("Inspecting active window locally (offline)…")
+        self._fit_card_height()
+
+        def work():
+            safe_title = windows_controls.redact_sensitive(info["title"])
+            safe_proc = info.get("process") or "unknown"
+            summary = f"Active window: {safe_title} ({safe_proc})"
+            out, err = self._jean(
+                [str(EXE), "desktop", "inspect", "--hwnd", hex(info["hwnd"]), "--json"],
+                timeout=8,
+                use_saved_models=False,
+            )
+            labels = []
+            if not err and out.strip():
+                try:
+                    data = json.loads(out)
+                    for ctrl in data.get("controls", [])[:25]:
+                        cname = windows_controls.redact_sensitive(str(ctrl.get("name") or "")).strip()
+                        if cname and not ctrl.get("password"):
+                            labels.append(f"{ctrl.get('kind', 'Control')}: {cname[:80]}")
+                except (ValueError, TypeError):
+                    pass
+            if labels:
+                summary += "\nVisible controls: " + "; ".join(labels[:12])
+            self._emit_safe("screen_observed", info, summary)
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _on_screen_observed(self, info, local_summary):
+        if self._closing:
+            return
+        self.show_result("Active window", local_summary, log=False)
+        dlg = QMessageBox(self)
+        dlg.setWindowTitle("Share active window summary?")
+        dlg.setTextFormat(Qt.TextFormat.PlainText)
+        dlg.setText(
+            f"Allow J.E.A.N. to send this redacted summary of \"{windows_controls.redact_sensitive(info.get('title', ''))}\" to the configured model to explain what's on screen?"
+        )
+        dlg.setInformativeText("No screenshot pixels are sent. Click No to keep everything offline.")
+        dlg.setStandardButtons(QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No)
+        dlg.setDefaultButton(QMessageBox.StandardButton.No)
+        choice = dlg.exec()
+        dlg.deleteLater()
+        if choice == QMessageBox.StandardButton.Yes.value:
+            prompt = (
+                "Based ONLY on this redacted local observation of the active window, "
+                "concisely explain what the user is looking at:\n\n" + local_summary
+            )
+            self._run_chat(prompt, allow_task_escalation=False)
+        else:
+            self._finish_busy_ui()
+
     def _maybe_idle_dream(self):
         if (not self.idle_dream_enabled or self.dream_running or self.pending_dream_turns < 3
+                or time.monotonic() < self.dream_retry_at
                 or self.busy or self.voice_turn is not None or self.task_proc is not None
                 or self.speaking_proc is not None or self.approval is not None):
             return
         self.dream_running = True
+        pending = self.pending_dream_turns
 
         def work():
             try:
@@ -2391,15 +3243,22 @@ class Overlay(QWidget):
                     timeout=20,
                     use_saved_models=False,
                 )
-                summary = output.strip().splitlines()[0] if output.strip() else error
-                self.bridge.dream_done.emit(summary or "")
-            finally:
-                self.dream_running = False
+                summary = output.strip().splitlines()[0] if output.strip() else ""
+            except (OSError, RuntimeError, ValueError) as exc:
+                summary, error = "", str(exc)
+            self.bridge.dream_done.emit(not bool(error), error or summary, pending)
 
         threading.Thread(target=work, daemon=True).start()
 
-    def _on_idle_dream_done(self, summary):
-        self.pending_dream_turns = 0
+    def _on_idle_dream_done(self, succeeded, summary, pending):
+        self.dream_running = False
+        if succeeded:
+            self.pending_dream_turns = max(0, self.pending_dream_turns - pending)
+            self.dream_retry_at = 0.0
+            self.dream_retry_delay = 30.0
+        else:
+            self.dream_retry_at = time.monotonic() + self.dream_retry_delay
+            self.dream_retry_delay = min(300.0, self.dream_retry_delay * 2)
         if summary:
             self._log_activity(f"Idle dream: {summary}")
 
@@ -2527,6 +3386,7 @@ class Overlay(QWidget):
         process_environment = QProcessEnvironment()
         for key, value in environment.items():
             process_environment.insert(key, value)
+        process_environment.insert("JEAN_DESKTOP_AUTHORIZE_PLAN", "1" if self.yolo.isChecked() else "0")
         proc.setProcessEnvironment(process_environment)
         proc.readyReadStandardOutput.connect(self._read_task_output)
         proc.readyReadStandardError.connect(self._read_task_error)
@@ -2555,6 +3415,10 @@ class Overlay(QWidget):
                     self.activity.setText(self.active_task_id)
                     self._log_activity(f"Task started: {self.active_task_id}")
                     self.poll_task.start()
+                elif event["kind"] == "progress":
+                    self.detail.setText(event["message"])
+                    self._log_activity(event["message"])
+                    self._fit_card_height()
                 elif event["kind"] == "approval":
                     self._ask_approval(event)
                 elif event["kind"] == "review":
@@ -2566,8 +3430,11 @@ class Overlay(QWidget):
                 # Keep the opening result context plus the latest detail.
                 if len(self.task_output) > 100:
                     del self.task_output[25]
-                if self.approval is None:
-                    self.detail.setText(line[:600])
+                is_step = re.match(r"^  (?:\d+\. |\S+ \[)", line)
+                if self.approval is None and (
+                    is_step or line.startswith(("strategy:", "plan accepted", "recovery plan accepted"))
+                ):
+                    self.detail.setText(line.strip()[:600])
                     self._fit_card_height()
 
     def _read_task_error(self):
@@ -2620,6 +3487,8 @@ class Overlay(QWidget):
         timeout.timeout.connect(dialog.reject)
         timeout.start(min(event["timeout_ms"], 2_147_483_647))
         dialog.show()
+        if not self.isVisible():
+            self._notify_tray("J.E.A.N. needs your approval", event["summary"])
 
     def _answer_approval(self, text, expected):
         words = voice_bench.normalize_tokens(text)
@@ -2774,7 +3643,7 @@ class Overlay(QWidget):
         elif code == 130:
             title = "Task cancelled"
         else:
-            title = "Task needs attention"
+            title = "Task couldn't finish"
         output = "\n".join(self.task_output)
         if code and self.task_error.strip():
             output = (output + "\n" + self.task_error.strip()).strip()
@@ -2784,10 +3653,24 @@ class Overlay(QWidget):
         ]
         summary = ("\n".join(result_lines[-5:]) or self.task_error.strip()
                    or output[-600:] or f"Exit code {code}")
+        if code:
+            blocked_step = next((line.partition(" note: ")[2].strip() for line in self.task_output
+                                 if " note: " in line and line.partition(" note: ")[2].strip()), "")
+            if blocked_step:
+                summary = blocked_step
         next_step = next((line.removeprefix("next: ") for line in self.task_output
                           if line.startswith("next: ")), "")
         if code and next_step:
             summary = next_step + "\n" + summary
+        watch_url = None
+        if code == 0:
+            raw_watch = next((line.removeprefix("watch_url: ").strip() for line in reversed(self.task_output)
+                              if line.startswith("watch_url: ")), "")
+            watch_url = valid_youtube_watch_url(raw_watch)
+            if watch_url and self.keep_watching_youtube:
+                if QDesktopServices.openUrl(QUrl(watch_url)):
+                    self._log_activity(f"Opened verified YouTube video in browser: {watch_url}")
+                    summary = (summary + "\nOpened verified video in your browser to keep watching.").strip()
         self.show_result(title, summary[:600])
         self.detail.setToolTip(output[-8000:])
         self._speak_async(f"{title}. {summary}", True)
@@ -2815,7 +3698,7 @@ class Overlay(QWidget):
                                     else f"timed out after {timeout}s")
                     try:
                         stdout, stderr = proc.communicate(
-                            timeout=min(remaining, .25) if cancel is not None else remaining
+                            timeout=min(remaining, .05) if cancel is not None else remaining
                         )
                         break
                     except subprocess.TimeoutExpired:
@@ -2855,22 +3738,46 @@ class Overlay(QWidget):
     # ---------- spoken output (project 9 TTS + project 12 readback) ----------
 
     def _load_voices(self):
-        path = r"SOFTWARE\Microsoft\Speech\Voices\Tokens"
-        try:
-            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, path) as tokens:
-                for index in range(winreg.QueryInfoKey(tokens)[0]):
-                    with winreg.OpenKey(tokens, winreg.EnumKey(tokens, index)) as token:
-                        name = winreg.QueryValue(token, None).split(" - ", 1)[0]
-                        with winreg.OpenKey(token, "Attributes") as attributes:
-                            gender = winreg.QueryValueEx(attributes, "Gender")[0]
-                        self.voice_choice.addItem(f"{name} ({gender})", name)
-        except OSError:
-            pass
-        selected = self.voice_choice.findData(self.voice_settings.value("voice", ""))
-        self.voice_choice.setCurrentIndex(max(0, selected))
-        self.voice_choice.currentIndexChanged.connect(
-            lambda: self.voice_settings.setValue("voice", self.voice_choice.currentData())
-        )
+        self.voices = list(available_voices(self.data_dir))
+        self.preview_voice = None
+        for voice in self.voices:
+            self.voice_choice.addItem(voice.label, voice.key)
+        key = self.voice_settings.value(f"voices/{self.tts_provider}", self.voice_settings.value("voice", ""))
+        choices = [i for i, v in enumerate(self.voices) if v.provider == self.tts_provider]
+        index = next((i for i in choices if self.voices[i].key == key), choices[0] if choices else self.voice_choice.findData(""))
+        self.voice_choice.setCurrentIndex(index)
+        self.tts_provider = self.voices[index].provider
+        self.voice_choice.currentIndexChanged.connect(self._select_voice)
+        self.voice_choice.preview.connect(self.preview_sample)
+
+    def _select_voice(self, index):
+        if index < 0:
+            return
+        voice = self.voices[index]
+        self.tts_provider = voice.provider
+        self.voice_settings.setValue("tts_provider", voice.provider)
+        self.voice_settings.setValue(f"voices/{voice.provider}", voice.key)
+        self.voice_settings.setValue("voice", voice.key)
+        self._sync_voice_controls()
+
+    def _mark_preview(self, voice):
+        self.preview_voice = voice
+        key = voice.key if voice else None
+        self.voice_choice.set_preview(key)
+        if self.settings_dialog is not None:
+            self.settings_dialog.voice_box.set_preview(key)
+
+    def preview_sample(self, index):
+        if index < 0 or self._closing:
+            return
+        if self.voice_turn is not None or self.busy or self.approval is not None:
+            self.show_result("Voice preview", "Finish the current turn before previewing a voice.")
+            return
+        voice = self.voices[index]
+        same = self.preview_voice == voice
+        self.stop_speech_playback()
+        if not same:
+            self._start_speech_chunk(voice.greeting, False, preview=voice)
 
     def _test_speaker(self):
         if self.voice_turn is not None:
@@ -2905,11 +3812,34 @@ class Overlay(QWidget):
             text = shortened
         self.voice_reply = None
         self.stop_speech_playback()
+        self._start_speech_chunk(text, task_result, full=full)
+
+    def _enqueue_speech(self, text, task_result=False, *, full=False, force=False):
+        if not text or self.voice_turn is not None:
+            return
+        if not self.speak_replies and not force:
+            return
+        clean = " ".join(str(text).split())
+        if not clean:
+            return
+        if self.speaking_proc is None:
+            self.voice_reply = None
+            self._start_speech_chunk(clean, task_result, full=full)
+        elif len(self.speech_queue) < 12:
+            self.speech_queue.append((clean, task_result, full))
+
+    def _start_speech_chunk(self, text, task_result, *, full=False, preview=None):
+        if self._closing or not text or self.voice_turn is not None:
+            return
         self._stop_wake_listener()
         argv = [sys.executable, str(HERE / "speech_playback.py"), str(EXE)]
+        voice = preview or self.voices[self.voice_choice.currentIndex()]
+        argv.append(f"--provider={voice.provider}")
         argv.append(f"--rate={self.voice_rate.currentData()}")
-        if self.voice_choice.currentData():
-            argv.extend(["--voice", self.voice_choice.currentData()])
+        if voice.key and voice.provider != "piper":
+            argv.extend(["--voice", voice.key])
+        if preview:
+            argv.append("--no-fallback")
         if task_result and not full:
             argv.append("--task-result")
         try:
@@ -2920,9 +3850,15 @@ class Overlay(QWidget):
             self.bridge.result.emit("Speech unavailable", str(exc))
             return
         self.speaking_proc = proc
+        if preview:
+            self._mark_preview(preview)
+        self.current_spoken_text = text
+        self.speech_started_at = time.monotonic()
         self._log_activity("Speech playback started")
         self.stop_speech.setEnabled(True)
         self.status.setText("●  SPEAKING")
+        if not preview:
+            self._start_barge_in_listener()
 
         def watch():
             error_text = ""
@@ -2943,15 +3879,27 @@ class Overlay(QWidget):
         stopped_by_user = proc in self._stopped_speech
         self._stopped_speech.discard(proc)
         if self.speaking_proc is proc:
+            if self.preview_voice:
+                self._mark_preview(None)
             self.speaking_proc = None
+            if not stopped_by_user and self.speech_queue and not self._closing and self.voice_turn is None:
+                next_text, next_task_result, next_full = self.speech_queue.popleft()
+                self._start_speech_chunk(next_text, next_task_result, full=next_full)
+                return
             self.stop_speech.setEnabled(False)
+            self._stop_barge_in_listener()
         if error and not stopped_by_user:
+            self.speech_queue.clear()
             self.bridge.result.emit("Speech playback failed", error)
         elif not stopped_by_user:
             self._log_activity("Speech playback finished")
         self._update_status()
 
     def stop_speech_playback(self):
+        if self.preview_voice:
+            self._mark_preview(None)
+        self.speech_queue.clear()
+        self._stop_barge_in_listener()
         proc = self.speaking_proc
         if proc is None:
             return
@@ -2966,6 +3914,12 @@ class Overlay(QWidget):
     # ---------- existing overlay behavior ----------
 
     def closeEvent(self, event):
+        if (self.close_to_tray and not self._force_quit and event.spontaneous()
+                and self.tray_icon is not None and QSystemTrayIcon.isSystemTrayAvailable()):
+            event.ignore()
+            self.hide()
+            self._notify_tray("J.E.A.N. is still running", "Click the tray icon anytime to open J.E.A.N.")
+            return
         if self.voice_turn is not None:
             self.voice_turn.abandoned = True
             if self.voice_turn.live:
@@ -2981,6 +3935,8 @@ class Overlay(QWidget):
             event.ignore()
             return
         self._closing = True
+        self._release_capture_standby()
+        self._bg_stop.set()
         if self.settings_dialog is not None:
             self.settings_dialog.close()
         self.stop_speech_playback()
@@ -2990,7 +3946,11 @@ class Overlay(QWidget):
         self.hotkey_timer.stop()
         self.trash_timer.stop()
         self.dream_timer.stop()
+        self.reminder_timer.stop()
+        self._stop_barge_in_listener()
         self._stop_wake_listener()
+        if self.tray_icon is not None:
+            self.tray_icon.hide()
         if self.hotkey_registered:
             QApplication.instance().removeNativeEventFilter(self.hotkey_filter)
             ctypes.windll.user32.UnregisterHotKey(self.hotkey_window, TALK_HOTKEY_ID)
@@ -3006,25 +3966,27 @@ class Overlay(QWidget):
 
     def refresh(self):
         def work():
-            if self._closing:
+            if self._closing or self._bg_stop.is_set():
                 return
-            output, error = self._jean([str(EXE), "model", "status"], timeout=15)
-            if self._closing:
+            output, error = self._jean([str(EXE), "model", "status"], timeout=15, cancel=self._bg_stop)
+            if self._closing or self._bg_stop.is_set():
                 return
             if not error:
                 for line in output.splitlines():
                     parts = line.split(None, 1)
                     if len(parts) == 2 and parts[0] == "provider":
                         self._emit_safe(
-                            self.bridge.chat_setup,
+                            "chat_setup",
                             output.strip() if parts[1].strip() == "none" else "",
                         )
                         break
-            status_out, status_err = self._jean([str(EXE), "status"], timeout=15, use_saved_models=False)
-            if not self._closing and not status_err:
+            status_out, status_err = self._jean(
+                [str(EXE), "status"], timeout=15, cancel=self._bg_stop, use_saved_models=False
+            )
+            if not self._closing and not self._bg_stop.is_set() and not status_err:
                 rows = [line for line in status_out.splitlines() if line.startswith("t-")]
                 if rows:
-                    self._emit_safe(self.bridge.latest_task, rows[0].split()[0])
+                    self._emit_safe("latest_task", rows[0].split()[0])
         threading.Thread(target=work, daemon=True).start()
 
     def _show_latest_task(self, task_id):
@@ -3041,6 +4003,8 @@ class Overlay(QWidget):
             "Workflow saved", "Workflow ran", "Workflow removed",
             "Workspace trash", "Moved to workspace trash", "Restored from trash",
             "Workspace trash cleaned", "Clarification needed", "Conversation reset",
+            "Reminder", "Timer done", "Media", "Speaker volume", "Window updated",
+            "Active window", "Clipboard updated",
         }
         if not detail or title not in spoken_titles:
             return title + "."

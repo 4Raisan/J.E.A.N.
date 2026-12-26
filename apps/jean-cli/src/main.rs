@@ -79,6 +79,7 @@ use jean_protocol::ipc::validate_task_id;
 use jean_store::{format_ms, EventRecord, TaskFilter, ToolRunRecord};
 use jean_tools::SortKey;
 
+mod browser_goal;
 mod desktop_goal;
 mod workspace_goal;
 mod desktop_request;
@@ -90,6 +91,7 @@ mod phase3;
 mod phase4;
 mod phase5;
 mod playbook;
+mod reminders;
 mod spoken_reply;
 
 #[derive(Parser)]
@@ -165,6 +167,20 @@ enum Command {
         /// Prior turns from the current conversation, serialized as readable text.
         #[arg(long, default_value = "")]
         context: String,
+        /// Emit incremental redacted NDJSON deltas (`{"delta":...}` and `{"done":true,"text":...}`).
+        #[arg(long)]
+        stream: bool,
+    },
+    /// Autonomously explore and complete a goal inside an unfamiliar webpage.
+    Web {
+        url: String,
+        #[arg(trailing_var_arg = true)]
+        goal: Vec<String>,
+    },
+    /// Manage persisted local reminders, timers, and recurring companion checks.
+    Remind {
+        #[command(subcommand)]
+        action: Option<reminders::RemindCommand>,
     },
     /// Audio endpoints, voice diagnostics and hotkey push-to-talk.
     Voice {
@@ -1040,7 +1056,17 @@ fn dispatch(command: Command) -> anyhow::Result<ExitCode> {
             Ok(ExitCode::SUCCESS)
         }
         Command::Interact { tty } => phase5::interact(&mut ctx, tty),
-        Command::Chat { message, context } => phase2::cmd_chat(&ctx, message, context),
+        Command::Chat {
+            message,
+            context,
+            stream,
+        } => phase2::cmd_chat(&ctx, message, context, stream),
+        Command::Web { url, goal } => {
+            let mut prompt = jean_policy::ConsolePrompt::new(&ctx.config.policy);
+            let cancel = jean_core::CancelFlag::new();
+            browser_goal::run(&mut ctx, &url, &goal.join(" "), &mut prompt, &cancel)
+        }
+        Command::Remind { action } => reminders::run_command(&mut ctx, action),
         Command::Voice { action } => phase5::voice(&mut ctx, action),
         Command::Run { tool, args, goal } => cmd_run(&mut ctx, tool, args, goal),
         Command::Tasks {

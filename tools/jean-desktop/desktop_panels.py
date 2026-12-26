@@ -1,15 +1,20 @@
-"""Optional audio controls and desktop layout editor."""
+"""Optional audio controls, desktop layout editor, and unified SettingsDialog."""
 
 import json
 import threading
+from pathlib import Path
 
 from PyQt6.QtCore import QSignalBlocker, Qt, QTimer, pyqtSignal
 from PyQt6.QtGui import QFont
 from PyQt6.QtWidgets import (
     QAbstractItemView, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFormLayout,
-    QGridLayout, QHBoxLayout, QLabel, QLineEdit, QListWidget, QListWidgetItem, QMenu,
-    QPlainTextEdit, QPushButton, QSlider, QTabWidget, QVBoxLayout, QWidget,
+    QGridLayout, QHBoxLayout, QInputDialog, QLabel, QLineEdit, QListWidget,
+    QListWidgetItem, QMenu, QPlainTextEdit, QPushButton, QSlider, QTabWidget,
+    QVBoxLayout, QWidget,
 )
+
+import config_editor
+from voice_picker import VoicePicker
 
 LAYOUT_KEY = "overlay/sections-v1"
 
@@ -56,6 +61,29 @@ def read_layout(settings, sections):
     except (ValueError, TypeError):
         saved = {}
     return {**saved, **{key: False for key in sections if key not in saved}}
+
+
+def tts_engine_summary(data_dir, provider="edge"):
+    if provider == "sapi":
+        return "Windows speech (offline)"
+    models_dir = Path(data_dir) / "models"
+    has_kokoro = False
+    has_piper = False
+    if models_dir.is_dir():
+        for entry in models_dir.glob("kokoro*"):
+            if entry.is_dir() and ((entry / "kokoro-v1.0.onnx").is_file() or (entry / "tokens.txt").is_file() or (entry / "voices.bin").is_file() or (entry / "voices-v1.0.bin").is_file()):
+                has_kokoro = True
+                break
+        piper_dir = models_dir / "piper"
+        if piper_dir.is_dir() and any(piper_dir.glob("*.onnx")):
+            has_piper = True
+    labels = {
+        "edge": "Edge Neural TTS (online)",
+        "kokoro": "Kokoro ONNX (offline)" + (" · ready" if has_kokoro else " · assets missing"),
+        "piper": "Piper ONNX (offline)" + (" · ready" if has_piper else " · assets missing"),
+    }
+    active = labels.get((provider or "edge").strip().lower(), labels["edge"])
+    return f"{active} · Windows SAPI automatic fallback"
 
 
 class LayoutEditor(QDialog):
@@ -137,8 +165,11 @@ class AudioControls(QWidget):
         devices.addAction("Recording devices", lambda: open_devices(True))
         devices.addAction("Playback devices", lambda: open_devices(False))
         settings.setMenu(devices)
-        grid.addWidget(wake, 4, 0)
-        grid.addWidget(settings, 4, 1, 1, 2)
+        if wake is not None:
+            grid.addWidget(wake, 4, 0)
+            grid.addWidget(settings, 4, 1, 1, 2)
+        else:
+            grid.addWidget(settings, 4, 0, 1, 3)
         grid.addWidget(voice, 5, 0, 1, 2)
         grid.addWidget(pace, 5, 2)
         self.error = QLabel()
@@ -241,17 +272,18 @@ class AudioControls(QWidget):
 
 class SettingsDialog(QDialog):
     """Unified, clean dark-themed Settings dialog so the main overlay card stays simple
-    while everyday customization, safety visibility, and memory controls stay one click away."""
+    while everyday customization, safe jean.toml toggles, and memory/playbook actions stay one click away."""
 
     status_ready = pyqtSignal(str)
-    memory_ready = pyqtSignal(str)
+    memory_data_ready = pyqtSignal(list, list, list, list)
+    action_feedback = pyqtSignal(str, bool)
 
     def __init__(self, overlay):
         super().__init__(overlay)
         self.overlay = overlay
         self._bg_cancel = threading.Event()
         self.setWindowTitle("J.E.A.N. Settings")
-        self.resize(560, 440)
+        self.resize(620, 520)
         self.setStyleSheet("""
             QDialog { background: #141827; color: #f1f0ff; }
             QTabWidget::pane { border: 1px solid rgba(183, 178, 242, 42); border-radius: 10px;
@@ -262,13 +294,16 @@ class SettingsDialog(QDialog):
             QTabBar::tab:selected { background: #2d2952; color: #ffffff; font-weight: 600; }
             QLabel { color: #e8e6ff; font-size: 12pt; }
             QCheckBox { color: #e8e6ff; spacing: 8px; font-size: 12pt; }
-            QLineEdit, QComboBox, QPlainTextEdit {
+            QLineEdit, QComboBox, QPlainTextEdit, QListWidget {
                 background: #101320; color: #f6f5ff; border: 1px solid rgba(205, 200, 255, 42);
-                border-radius: 8px; padding: 6px 8px; font-size: 12pt;
+                border-radius: 8px; padding: 5px 8px; font-size: 12pt;
             }
+            QListWidget::item { padding: 3px 4px; }
+            QListWidget::item:selected { background: #3b3563; color: #ffffff; }
             QPushButton { background: #262a42; color: #e9e6ff; border: 1px solid rgba(205, 200, 255, 48);
-                          border-radius: 8px; padding: 6px 12px; font-size: 11pt; }
+                          border-radius: 8px; padding: 5px 11px; font-size: 11pt; }
             QPushButton:hover { background: #3b3563; }
+            QPushButton:disabled { color: #757c9c; }
         """)
 
         root = QVBoxLayout(self)
@@ -282,16 +317,6 @@ class SettingsDialog(QDialog):
         general = QWidget()
         gen_form = QFormLayout(general)
         gen_form.setSpacing(10)
-
-        self.mode_box = QComboBox()
-        for value, label in (("smart", "Smart (auto Chat or Task)"),
-                             ("task", "Task (always run actions)"),
-                             ("chat", "Chat (read-only conversation)")):
-            self.mode_box.addItem(label, value)
-        self.mode_box.currentIndexChanged.connect(
-            lambda: self.overlay.set_mode(self.mode_box.currentData())
-        )
-        gen_form.addRow("Default mode", self.mode_box)
 
         ws_row = QHBoxLayout()
         self.ws_edit = QLineEdit()
@@ -316,9 +341,17 @@ class SettingsDialog(QDialog):
         self.brief_check.toggled.connect(self.overlay.set_brief_speech)
         gen_form.addRow("", self.brief_check)
 
+        self.keep_youtube_check = QCheckBox("Open verified YouTube videos in browser to keep watching")
+        self.keep_youtube_check.toggled.connect(self.overlay.set_keep_watching_youtube)
+        gen_form.addRow("", self.keep_youtube_check)
+
         self.ontop_check = QCheckBox("Always keep J.E.A.N. above other windows")
         self.ontop_check.toggled.connect(self.overlay.set_always_on_top)
         gen_form.addRow("", self.ontop_check)
+
+        self.close_to_tray_check = QCheckBox("Hide to system tray when closing the card")
+        self.close_to_tray_check.toggled.connect(self.overlay.set_close_to_tray)
+        gen_form.addRow("", self.close_to_tray_check)
 
         self.dream_check = QCheckBox("Consolidate memory automatically when idle")
         self.dream_check.toggled.connect(self.overlay.set_idle_dream_enabled)
@@ -345,7 +378,24 @@ class SettingsDialog(QDialog):
         self.wake_check.toggled.connect(self.overlay.wake_button.setChecked)
         voice_form.addRow("Wake word", self.wake_check)
 
-        self.voice_box = QComboBox()
+        self.barge_in_check = QCheckBox("Allow saying “JEAN” to interrupt while speaking (barge-in)")
+        self.barge_in_check.toggled.connect(self.overlay.set_barge_in_enabled)
+        voice_form.addRow("Interruption", self.barge_in_check)
+
+        self.tts_provider_box = QComboBox()
+        for label, prov in (
+            ("Edge Neural (Online)", "edge"),
+            ("Kokoro ONNX (Offline)", "kokoro"),
+            ("Piper (Offline)", "piper"),
+            ("Windows (Offline)", "sapi"),
+        ):
+            if any(v.provider == prov for v in overlay.voices):
+                self.tts_provider_box.addItem(label, prov)
+        self.tts_provider_box.currentIndexChanged.connect(self._sync_tts_provider_to_overlay)
+        voice_form.addRow("TTS provider", self.tts_provider_box)
+
+        self.voice_box = VoicePicker()
+        self.voice_box.preview.connect(overlay.preview_sample)
         self.voice_box.currentIndexChanged.connect(self._sync_voice_to_overlay)
         voice_form.addRow("Spoken voice", self.voice_box)
 
@@ -354,6 +404,11 @@ class SettingsDialog(QDialog):
             self.pace_box.addItem(label, rate)
         self.pace_box.currentIndexChanged.connect(self._sync_pace_to_overlay)
         voice_form.addRow("Speaking pace", self.pace_box)
+
+        self.tts_engine_label = QLabel(tts_engine_summary(self.overlay.data_dir, getattr(self.overlay, "tts_provider", "edge")))
+        self.tts_engine_label.setWordWrap(True)
+        self.tts_engine_label.setStyleSheet("color: #9da6c4; font-size: 11pt;")
+        voice_form.addRow("Voice synthesis", self.tts_engine_label)
 
         self.listener_label = QLabel()
         self.listener_label.setWordWrap(True)
@@ -380,19 +435,71 @@ class SettingsDialog(QDialog):
         # --- Tab 3: Safety & Tools ---
         safety_tab = QWidget()
         safety_box = QVBoxLayout(safety_tab)
-        safety_box.setSpacing(8)
+        safety_box.setSpacing(7)
 
         self.yolo_check = QCheckBox("Auto-approve routine steps (YOLO mode)")
         self.yolo_check.toggled.connect(self.overlay.yolo.setChecked)
         safety_box.addWidget(self.yolo_check)
 
+        self.startup_check = QCheckBox("Start in Pro view with Smart mode, Wake and YOLO on")
+        self.startup_check.setToolTip("When off, JEAN remembers your last choices instead.")
+        self.startup_check.toggled.connect(
+            lambda enabled: self.overlay.voice_settings.setValue("startup/smart_wake_yolo", enabled)
+        )
+        safety_box.addWidget(self.startup_check)
+
         safety_note = QLabel(
-            "Workspace file sharing, desktop UI observations, and unlisted browser origins "
-            "(such as YouTube or Bing) always ask for explicit approval even when YOLO is on."
+            "Workspace file sharing, desktop UI observations, screen reading, and unlisted browser origins "
+            "always ask for explicit approval even when YOLO is on."
         )
         safety_note.setWordWrap(True)
         safety_note.setStyleSheet("color: #9da6c4; font-size: 11pt;")
         safety_box.addWidget(safety_note)
+
+        cfg_checks = QHBoxLayout()
+        self.desktop_enabled_check = QCheckBox("Enable desktop automation")
+        self.browser_enabled_check = QCheckBox("Enable controlled browser")
+        self.browser_headless_check = QCheckBox("Headless browser")
+        cfg_checks.addWidget(self.desktop_enabled_check)
+        cfg_checks.addWidget(self.browser_enabled_check)
+        cfg_checks.addWidget(self.browser_headless_check)
+        safety_box.addLayout(cfg_checks)
+
+        origins_hdr = QLabel("Allowlisted browser origins (unlisted origins prompt per origin):")
+        origins_hdr.setStyleSheet("color: #c9c5f0; font-size: 11pt;")
+        safety_box.addWidget(origins_hdr)
+
+        origins_row = QHBoxLayout()
+        self.origins_list = QListWidget()
+        self.origins_list.setFixedHeight(78)
+        origins_btns = QVBoxLayout()
+        origins_btns.setSpacing(4)
+        add_origin_btn = QPushButton("Add origin…")
+        add_origin_btn.clicked.connect(self._add_origin)
+        rm_origin_btn = QPushButton("Remove")
+        rm_origin_btn.clicked.connect(self._remove_origin)
+        origins_btns.addWidget(add_origin_btn)
+        origins_btns.addWidget(rm_origin_btn)
+        origins_btns.addStretch()
+        origins_row.addWidget(self.origins_list, 1)
+        origins_row.addLayout(origins_btns)
+        safety_box.addLayout(origins_row)
+
+        verify_row = QHBoxLayout()
+        verify_lbl = QLabel("Verify command")
+        self.verify_cmd_edit = QLineEdit()
+        self.verify_cmd_edit.setPlaceholderText("e.g. cargo test (optional for coding delegation)")
+        self.save_toml_btn = QPushButton("Save config")
+        self.save_toml_btn.clicked.connect(self._save_toml_config)
+        verify_row.addWidget(verify_lbl)
+        verify_row.addWidget(self.verify_cmd_edit, 1)
+        verify_row.addWidget(self.save_toml_btn)
+        safety_box.addLayout(verify_row)
+
+        self.config_status = QLabel()
+        self.config_status.setWordWrap(True)
+        self.config_status.setStyleSheet("color: #91dfc5; font-size: 11pt;")
+        safety_box.addWidget(self.config_status)
 
         self.status_view = QPlainTextEdit()
         self.status_view.setReadOnly(True)
@@ -417,27 +524,65 @@ class SettingsDialog(QDialog):
         # --- Tab 4: Memory & Playbooks ---
         mem_tab = QWidget()
         mem_box = QVBoxLayout(mem_tab)
-        mem_box.setSpacing(8)
+        mem_box.setSpacing(6)
 
-        mem_hint = QLabel("Local facts J.E.A.N. remembers and verified playbooks for known tasks:")
-        mem_hint.setWordWrap(True)
-        mem_box.addWidget(mem_hint)
+        self.memory_status = QLabel("Local memories, known playbooks, and active reminders:")
+        self.memory_status.setWordWrap(True)
+        mem_box.addWidget(self.memory_status)
 
-        self.memory_view = QPlainTextEdit()
-        self.memory_view.setReadOnly(True)
-        self.memory_view.setPlaceholderText("Loading local memory and playbooks…")
-        mem_box.addWidget(self.memory_view, 1)
+        mem_hdr = QHBoxLayout()
+        mem_hdr.addWidget(QLabel("Saved memories"))
+        mem_hdr.addStretch()
+        remember_btn = QPushButton("Remember…")
+        remember_btn.clicked.connect(self.overlay.prompt_remember_fact)
+        self.forget_mem_btn = QPushButton("Forget selected")
+        self.forget_mem_btn.clicked.connect(self._forget_selected_memory)
+        mem_hdr.addWidget(remember_btn)
+        mem_hdr.addWidget(self.forget_mem_btn)
+        mem_box.addLayout(mem_hdr)
+
+        self.memory_list = QListWidget()
+        mem_box.addWidget(self.memory_list, 1)
+
+        pb_hdr = QHBoxLayout()
+        pb_hdr.addWidget(QLabel("Known playbooks"))
+        pb_hdr.addStretch()
+        self.run_pb_btn = QPushButton("Run")
+        self.run_pb_btn.clicked.connect(self._run_selected_playbook)
+        self.undo_pb_btn = QPushButton("Undo")
+        self.undo_pb_btn.clicked.connect(self._undo_selected_playbook)
+        self.forget_pb_btn = QPushButton("Forget")
+        self.forget_pb_btn.clicked.connect(self._forget_selected_playbook)
+        pb_hdr.addWidget(self.run_pb_btn)
+        pb_hdr.addWidget(self.undo_pb_btn)
+        pb_hdr.addWidget(self.forget_pb_btn)
+        mem_box.addLayout(pb_hdr)
+
+        self.playbook_list = QListWidget()
+        mem_box.addWidget(self.playbook_list, 1)
+
+        rem_hdr = QHBoxLayout()
+        rem_hdr.addWidget(QLabel("Pending reminders & timers"))
+        rem_hdr.addStretch()
+        self.cancel_rem_btn = QPushButton("Cancel selected")
+        self.cancel_rem_btn.clicked.connect(self._cancel_selected_reminder)
+        rem_hdr.addWidget(self.cancel_rem_btn)
+        mem_box.addLayout(rem_hdr)
+
+        self.reminder_list = QListWidget()
+        mem_box.addWidget(self.reminder_list, 1)
 
         mem_btns = QHBoxLayout()
-        remember_btn = QPushButton("Remember fact…")
-        remember_btn.clicked.connect(self.overlay.prompt_remember_fact)
         dream_btn = QPushButton("Dream now")
         dream_btn.clicked.connect(self.overlay._trigger_dream_menu)
         refresh_mem = QPushButton("Refresh")
         refresh_mem.clicked.connect(self.refresh_memory_async)
-        mem_btns.addWidget(remember_btn)
         mem_btns.addWidget(dream_btn)
         mem_btns.addWidget(refresh_mem)
+        self._skills = []
+        self.skills_btn = QPushButton("Skills (0)")
+        self.skills_btn.clicked.connect(self._open_skills_dialog)
+        mem_btns.addWidget(self.skills_btn)
         mem_btns.addStretch()
         mem_box.addLayout(mem_btns)
 
@@ -452,7 +597,8 @@ class SettingsDialog(QDialog):
         root.addLayout(footer)
 
         self.status_ready.connect(self.status_view.setPlainText)
-        self.memory_ready.connect(self.memory_view.setPlainText)
+        self.memory_data_ready.connect(self._populate_memory_lists)
+        self.action_feedback.connect(self._on_action_feedback)
         self.sync_from_overlay()
         enforce_positive_fonts(self)
 
@@ -460,6 +606,7 @@ class SettingsDialog(QDialog):
         super().showEvent(event)
         self._bg_cancel = threading.Event()
         self.sync_from_overlay()
+        self.refresh_toml_fields()
         self.refresh_status_async()
         self.refresh_memory_async()
 
@@ -473,8 +620,6 @@ class SettingsDialog(QDialog):
 
     def sync_from_overlay(self):
         ov = self.overlay
-        with QSignalBlocker(self.mode_box):
-            self.mode_box.setCurrentIndex(max(0, self.mode_box.findData(ov.mode)))
         with QSignalBlocker(self.ws_edit):
             self.ws_edit.setText(ov.workspace.text().strip())
         with QSignalBlocker(self.speak_check):
@@ -482,22 +627,97 @@ class SettingsDialog(QDialog):
         with QSignalBlocker(self.brief_check):
             self.brief_check.setChecked(ov.brief_speech)
             self.brief_check.setEnabled(ov.speak_replies)
+        with QSignalBlocker(self.keep_youtube_check):
+            self.keep_youtube_check.setChecked(ov.keep_watching_youtube)
         with QSignalBlocker(self.ontop_check):
             self.ontop_check.setChecked(ov.always_on_top)
+        with QSignalBlocker(self.close_to_tray_check):
+            self.close_to_tray_check.setChecked(ov.close_to_tray)
         with QSignalBlocker(self.dream_check):
             self.dream_check.setChecked(ov.idle_dream_enabled)
         with QSignalBlocker(self.wake_check):
             self.wake_check.setChecked(ov.wake_button.isChecked())
+        with QSignalBlocker(self.barge_in_check):
+            self.barge_in_check.setChecked(ov.barge_in_enabled)
+        with QSignalBlocker(self.startup_check):
+            self.startup_check.setChecked(ov.voice_settings.value("startup/smart_wake_yolo", False, type=bool))
         with QSignalBlocker(self.yolo_check):
             self.yolo_check.setChecked(ov.yolo.isChecked())
-        with QSignalBlocker(self.voice_box):
-            self.voice_box.clear()
-            for idx in range(ov.voice_choice.count()):
-                self.voice_box.addItem(ov.voice_choice.itemText(idx), ov.voice_choice.itemData(idx))
-            self.voice_box.setCurrentIndex(max(0, ov.voice_choice.currentIndex()))
+        self.sync_voice_controls()
         with QSignalBlocker(self.pace_box):
             self.pace_box.setCurrentIndex(max(0, self.pace_box.findData(ov.voice_rate.currentData())))
         self.listener_label.setText(ov.listening_summary())
+
+    def _config_path(self):
+        return config_editor.resolve_config_path(root_dir=self.overlay.repo_root, data_dir=self.overlay.data_dir)
+
+    def refresh_toml_fields(self):
+        try:
+            cfg = config_editor.load_editable_settings(
+                self._config_path(), root_dir=self.overlay.repo_root
+            )
+        except (OSError, ValueError) as exc:
+            self.config_status.setStyleSheet("color: #ff9c9c; font-size: 11pt;")
+            self.config_status.setText(f"Could not read config: {exc}")
+            return
+        with QSignalBlocker(self.desktop_enabled_check):
+            self.desktop_enabled_check.setChecked(cfg["desktop_enabled"])
+        with QSignalBlocker(self.browser_enabled_check):
+            self.browser_enabled_check.setChecked(cfg["browser_enabled"])
+        with QSignalBlocker(self.browser_headless_check):
+            self.browser_headless_check.setChecked(cfg["browser_headless"])
+        self.origins_list.clear()
+        for origin in cfg["allowed_origins"]:
+            self.origins_list.addItem(origin)
+        with QSignalBlocker(self.verify_cmd_edit):
+            self.verify_cmd_edit.setText(cfg["verify_command"])
+        self.config_status.setStyleSheet("color: #9da6c4; font-size: 11pt;")
+        self.config_status.setText(f"Editing {cfg['config_path']}")
+
+    def _add_origin(self):
+        raw, accepted = QInputDialog.getText(
+            self, "Allow browser origin", "Enter origin URL (e.g. https://www.youtube.com)"
+        )
+        if not accepted or not raw.strip():
+            return
+        try:
+            origin = config_editor.validate_origin(raw)
+        except ValueError as exc:
+            self.config_status.setStyleSheet("color: #ff9c9c; font-size: 11pt;")
+            self.config_status.setText(str(exc))
+            return
+        existing = [self.origins_list.item(i).text() for i in range(self.origins_list.count())]
+        if origin not in existing:
+            self.origins_list.addItem(origin)
+        self.config_status.setStyleSheet("color: #91dfc5; font-size: 11pt;")
+        self.config_status.setText(f"Added {origin} (click Save config to persist)")
+
+    def _remove_origin(self):
+        row = self.origins_list.currentRow()
+        if row >= 0:
+            item = self.origins_list.takeItem(row)
+            if item is not None:
+                self.config_status.setStyleSheet("color: #91dfc5; font-size: 11pt;")
+                self.config_status.setText(f"Removed {item.text()} (click Save config to persist)")
+
+    def _save_toml_config(self):
+        origins = [self.origins_list.item(i).text() for i in range(self.origins_list.count())]
+        updates = {
+            "desktop_enabled": self.desktop_enabled_check.isChecked(),
+            "browser_enabled": self.browser_enabled_check.isChecked(),
+            "browser_headless": self.browser_headless_check.isChecked(),
+            "allowed_origins": origins,
+            "verify_command": self.verify_cmd_edit.text().strip(),
+        }
+        try:
+            saved_path = config_editor.save_editable_settings(self._config_path(), updates)
+        except (OSError, ValueError) as exc:
+            self.config_status.setStyleSheet("color: #ff9c9c; font-size: 11pt;")
+            self.config_status.setText(f"Save failed: {exc}")
+            return
+        self.config_status.setStyleSheet("color: #91dfc5; font-size: 11pt;")
+        self.config_status.setText(f"Saved {saved_path}")
+        self.refresh_status_async()
 
     def _browse_workspace(self):
         self.overlay._choose_workspace()
@@ -508,6 +728,22 @@ class SettingsDialog(QDialog):
         self.overlay.set_workspace_path(path)
         with QSignalBlocker(self.ws_edit):
             self.ws_edit.setText(path)
+
+    def sync_voice_controls(self):
+        ov = self.overlay
+        with QSignalBlocker(self.tts_provider_box), QSignalBlocker(self.voice_box):
+            self.tts_provider_box.setCurrentIndex(self.tts_provider_box.findData(ov.tts_provider))
+            if not self.voice_box.count():
+                for voice in ov.voices:
+                    self.voice_box.addItem(voice.label, voice.key)
+            self.voice_box.setCurrentIndex(ov.voice_choice.currentIndex())
+            self.voice_box.set_preview(ov.voice_choice.preview_key)
+        self.tts_engine_label.setText(tts_engine_summary(ov.data_dir, ov.tts_provider))
+
+    def _sync_tts_provider_to_overlay(self):
+        prov = self.tts_provider_box.currentData()
+        if hasattr(self.overlay, "set_tts_provider"):
+            self.overlay.set_tts_provider(prov)
 
     def _sync_voice_to_overlay(self):
         idx = self.voice_box.currentIndex()
@@ -535,15 +771,155 @@ class SettingsDialog(QDialog):
         self.overlay.load_settings_status(emit_safe, cancel=cancel)
 
     def refresh_memory_async(self):
-        self.memory_view.setPlainText("Loading local memories and playbooks…")
+        self.memory_status.setText("Loading local memories, playbooks, and reminders…")
         cancel = self._bg_cancel
 
-        def emit_safe(text):
+        def emit_safe(memories, playbooks, reminders, skills=None):
             if cancel.is_set():
                 return
             try:
-                self.memory_ready.emit(text)
+                self.memory_data_ready.emit(memories, playbooks, reminders, list(skills or []))
             except RuntimeError:
                 pass
 
-        self.overlay.load_settings_memory(emit_safe, cancel=cancel)
+        self.overlay.load_settings_structured_memory(emit_safe, cancel=cancel)
+
+    def _populate_memory_lists(self, memories, playbooks, reminders, skills=None):
+        self.memory_list.clear()
+        for mem_id, label in memories:
+            item = QListWidgetItem(label)
+            item.setData(Qt.ItemDataRole.UserRole, mem_id)
+            self.memory_list.addItem(item)
+        if not memories:
+            self.memory_list.addItem(QListWidgetItem("(No saved memories yet)"))
+
+        self.playbook_list.clear()
+        for pb_name, label in playbooks:
+            item = QListWidgetItem(label)
+            item.setData(Qt.ItemDataRole.UserRole, pb_name)
+            self.playbook_list.addItem(item)
+        if not playbooks:
+            self.playbook_list.addItem(QListWidgetItem("(No saved playbooks yet)"))
+
+        self.reminder_list.clear()
+        for rem_id, label in reminders:
+            item = QListWidgetItem(label)
+            item.setData(Qt.ItemDataRole.UserRole, rem_id)
+            self.reminder_list.addItem(item)
+        if not reminders:
+            self.reminder_list.addItem(QListWidgetItem("(No pending reminders or timers)"))
+
+        self._skills = list(skills or [])
+        if hasattr(self, "skills_btn"):
+            self.skills_btn.setText(f"Skills ({len(self._skills)})")
+        self.memory_status.setText(
+            f"{len(memories)} memor{'y' if len(memories) == 1 else 'ies'} · "
+            f"{len(playbooks)} playbook{'' if len(playbooks) == 1 else 's'} · "
+            f"{len(self._skills)} skill{'' if len(self._skills) == 1 else 's'} · "
+            f"{len(reminders)} pending reminder{'' if len(reminders) == 1 else 's'}"
+        )
+
+    def _on_action_feedback(self, message, ok):
+        color = "#91dfc5" if ok else "#ff9c9c"
+        self.memory_status.setStyleSheet(f"color: {color}; font-size: 12pt;")
+        self.memory_status.setText(message)
+        if ok:
+            self.refresh_memory_async()
+
+    def _selected_user_data(self, widget):
+        item = widget.currentItem()
+        return item.data(Qt.ItemDataRole.UserRole) if item is not None else None
+
+    def _run_bg_action(self, fn):
+        cancel = self._bg_cancel
+
+        def work():
+            msg, ok = fn(cancel)
+            if not cancel.is_set():
+                try:
+                    self.action_feedback.emit(msg, ok)
+                except RuntimeError:
+                    pass
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _forget_selected_memory(self):
+        mem_id = self._selected_user_data(self.memory_list)
+        if not mem_id:
+            self.memory_status.setText("Select a saved memory item first.")
+            return
+        self._run_bg_action(lambda cancel: self.overlay.forget_memory_by_id(mem_id, cancel=cancel))
+
+    def _run_selected_playbook(self):
+        name = self._selected_user_data(self.playbook_list)
+        if not name:
+            self.memory_status.setText("Select a playbook first.")
+            return
+        if self.overlay.busy or self.overlay.voice_turn is not None:
+            self.memory_status.setText("Wait for the current overlay action to finish.")
+            return
+        self.overlay._run_task(f"/playbook run {name}")
+        self.memory_status.setText(f"Dispatched playbook '{name}'.")
+
+    def _undo_selected_playbook(self):
+        name = self._selected_user_data(self.playbook_list)
+        if not name:
+            self.memory_status.setText("Select a playbook first.")
+            return
+        self._run_bg_action(lambda cancel: self.overlay.undo_playbook_by_name(name, cancel=cancel))
+
+    def _forget_selected_playbook(self):
+        name = self._selected_user_data(self.playbook_list)
+        if not name:
+            self.memory_status.setText("Select a playbook first.")
+            return
+        self._run_bg_action(lambda cancel: self.overlay.forget_playbook_by_name(name, cancel=cancel))
+
+    def _cancel_selected_reminder(self):
+        rem_id = self._selected_user_data(self.reminder_list)
+        if not rem_id:
+            self.memory_status.setText("Select a pending reminder first.")
+            return
+        self._run_bg_action(lambda cancel: self.overlay.cancel_reminder_by_id(rem_id, cancel=cancel))
+
+    def _open_skills_dialog(self):
+        dlg = QDialog(self)
+        dlg.setWindowTitle("Learned Transferable Skills")
+        dlg.resize(520, 340)
+        dlg.setStyleSheet(self.styleSheet())
+        layout = QVBoxLayout(dlg)
+        hint = QLabel(
+            "Abstract skills distilled from verified tasks and dreaming. "
+            "J.E.A.N. recalls matching skills when handling unfamiliar domains or platforms."
+        )
+        hint.setWordWrap(True)
+        layout.addWidget(hint)
+        skill_list = QListWidget()
+        skills = getattr(self, "_skills", [])
+        for slug, label in skills:
+            item = QListWidgetItem(label)
+            item.setData(Qt.ItemDataRole.UserRole, slug)
+            skill_list.addItem(item)
+        if not skills:
+            skill_list.addItem(QListWidgetItem("(No transferable skills learned yet)"))
+        layout.addWidget(skill_list)
+        btns = QHBoxLayout()
+        forget_btn = QPushButton("Forget selected")
+        forget_btn.setEnabled(bool(skills))
+        close_btn = QPushButton("Close")
+        close_btn.clicked.connect(dlg.accept)
+        btns.addWidget(forget_btn)
+        btns.addStretch()
+        btns.addWidget(close_btn)
+        layout.addLayout(btns)
+
+        def do_forget():
+            slug = self._selected_user_data(skill_list)
+            if not slug:
+                self.memory_status.setText("Select a learned skill first.")
+                return
+            self._run_bg_action(lambda cancel: self.overlay.forget_skill_by_slug(slug, cancel=cancel))
+            dlg.accept()
+
+        forget_btn.clicked.connect(do_forget)
+        dlg.exec()

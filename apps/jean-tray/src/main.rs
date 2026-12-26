@@ -10,6 +10,7 @@ use std::process::{Child, Command};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
 const OPEN_TASK_BOARD_ID: &str = "open-task-board";
+const OPEN_OVERLAY_ID: &str = "open-overlay";
 const QUIT_ID: &str = "quit";
 
 fn main() -> Result<()> {
@@ -20,7 +21,7 @@ fn main() -> Result<()> {
         if !pump_win32_messages() {
             break;
         }
-        if !dispatch_pending_events(&mut owned_children, open_status) {
+        if !dispatch_pending_events(&mut owned_children, open_status, open_overlay) {
             break;
         }
 
@@ -93,10 +94,17 @@ fn handle_menu_action(
     id: &str,
     owned_children: &mut Vec<Child>,
     spawn_status: &impl Fn() -> Option<Child>,
+    spawn_overlay: &impl Fn() -> Option<Child>,
 ) -> bool {
     match id {
         OPEN_TASK_BOARD_ID => {
             if let Some(child) = spawn_status() {
+                owned_children.push(child);
+            }
+            true
+        }
+        OPEN_OVERLAY_ID => {
+            if let Some(child) = spawn_overlay() {
                 owned_children.push(child);
             }
             true
@@ -109,6 +117,7 @@ fn handle_menu_action(
 fn dispatch_pending_events(
     owned_children: &mut Vec<Child>,
     spawn_status: impl Fn() -> Option<Child>,
+    spawn_overlay: impl Fn() -> Option<Child>,
 ) -> bool {
     while let Ok(event) = TrayIconEvent::receiver().try_recv() {
         if matches!(
@@ -126,7 +135,7 @@ fn dispatch_pending_events(
     }
 
     while let Ok(event) = MenuEvent::receiver().try_recv() {
-        if !handle_menu_action(event.id().as_ref(), owned_children, &spawn_status) {
+        if !handle_menu_action(event.id().as_ref(), owned_children, &spawn_status, &spawn_overlay) {
             return false;
         }
     }
@@ -136,6 +145,12 @@ fn dispatch_pending_events(
 
 fn menu() -> Menu {
     let m = Menu::new();
+    let _ = m.append(&MenuItem::with_id(
+        OPEN_OVERLAY_ID,
+        "Open J.E.A.N. Overlay",
+        true,
+        None,
+    ));
     let _ = m.append(&MenuItem::with_id(
         OPEN_TASK_BOARD_ID,
         "Open task board (jean status)",
@@ -177,6 +192,33 @@ fn open_status() -> Option<Child> {
     status_command(&jean).spawn().ok()
 }
 
+fn overlay_command(launcher: &Path) -> Command {
+    let mut command = Command::new("cmd.exe");
+    command.args(["/C", &launcher.to_string_lossy()]);
+    if let Some(dir) = launcher.parent() {
+        command.current_dir(dir);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    command
+}
+
+fn open_overlay() -> Option<Child> {
+    let mut dir = std::env::current_exe().ok()?.parent()?.to_path_buf();
+    for _ in 0..6 {
+        let candidate = dir.join("Open JEAN Desktop.cmd");
+        if candidate.is_file() {
+            return overlay_command(&candidate).spawn().ok();
+        }
+        dir = dir.parent()?.to_path_buf();
+    }
+    None
+}
+
 fn reap_exited(children: &mut Vec<Child>) {
     children.retain_mut(|child| match child.try_wait() {
         Ok(Some(_)) => false,
@@ -209,7 +251,7 @@ mod tests {
             .filter(|item| matches!(item, muda::MenuItemKind::MenuItem(_)))
             .map(|item| item.id().as_ref().to_owned())
             .collect();
-        assert_eq!(ids, [OPEN_TASK_BOARD_ID, QUIT_ID]);
+        assert_eq!(ids, [OPEN_OVERLAY_ID, OPEN_TASK_BOARD_ID, QUIT_ID]);
     }
 
     #[test]
@@ -219,14 +261,32 @@ mod tests {
 
         let mut children = Vec::new();
         let opened = Cell::new(0usize);
-        let cont = handle_menu_action(OPEN_TASK_BOARD_ID, &mut children, &|| {
-            opened.set(opened.get() + 1);
-            None
-        });
+        let overlay_opened = Cell::new(0usize);
+        let cont = handle_menu_action(
+            OPEN_TASK_BOARD_ID,
+            &mut children,
+            &|| {
+                opened.set(opened.get() + 1);
+                None
+            },
+            &|| None,
+        );
         assert!(cont);
         assert_eq!(opened.get(), 1);
 
-        let cont_quit = handle_menu_action(QUIT_ID, &mut children, &|| None);
+        let cont_ov = handle_menu_action(
+            OPEN_OVERLAY_ID,
+            &mut children,
+            &|| None,
+            &|| {
+                overlay_opened.set(overlay_opened.get() + 1);
+                None
+            },
+        );
+        assert!(cont_ov);
+        assert_eq!(overlay_opened.get(), 1);
+
+        let cont_quit = handle_menu_action(QUIT_ID, &mut children, &|| None, &|| None);
         assert!(!cont_quit);
 
         drop(tray);
