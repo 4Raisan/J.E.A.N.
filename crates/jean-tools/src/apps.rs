@@ -1783,6 +1783,37 @@ pub fn discover_apps(
         return Ok(ctx.finish(query));
     }
 
+    if limits.enables(DiscoverySource::Registry)
+        && classify_match(query, "Steam") == Some(MatchKind::Exact)
+    {
+        let target = RegistryTarget {
+            hive: Hive::CurrentUser,
+            sub_key: r"SOFTWARE\Valve".to_owned(),
+            layout: RegistryLayout::AppPaths,
+        };
+        if let Some(path) = reg_value(&target, "Steam", "SteamExe").map(PathBuf::from) {
+            if path.is_absolute()
+                && path.file_name().is_some_and(|name| name.eq_ignore_ascii_case("steam.exe"))
+                && path.is_file()
+            {
+                ctx.sources_used.push(DiscoverySource::Registry);
+                ctx.add_candidate(AppCandidate {
+                    display_name: "Steam".to_owned(),
+                    exe_path: Some(path),
+                    sources: vec![Provenance {
+                        source: DiscoverySource::Registry,
+                        seen_at: r"HKCU\SOFTWARE\Valve\Steam\SteamExe".to_owned(),
+                        app_path_value: None,
+                    }],
+                    match_kind: MatchKind::Exact,
+                    is_broken: false,
+                    install_location: None,
+                });
+                return Ok(ctx.finish(query));
+            }
+        }
+    }
+
     let exts = executable_extensions(env.pathext.as_deref());
 
     if limits.enables(DiscoverySource::Path) {

@@ -134,10 +134,16 @@ fn ask_inner(
 ) -> Result<Planned> {
     let system = system_prompt(ctx);
     let workspace_scope = crate::intent::workspace_root(ctx).map(|p| p.display().to_string());
-    let memory_hint = crate::dream::recall_context(ctx, goal, workspace_scope.as_deref(), 900)
-        .ok()
-        .map(|recalled| recalled.render_prompt_block(900))
-        .unwrap_or_default();
+    let memory_hint = crate::dream::recall_for_transfer(
+        ctx,
+        goal,
+        "cli",
+        workspace_scope.as_deref(),
+        1100,
+    )
+    .ok()
+    .map(|recalled| recalled.render_prompt_block(1100))
+    .unwrap_or_default();
     let mut rejected: Vec<String> = Vec::new();
     let mut elapsed = 0_u64;
     let mut tokens = None;

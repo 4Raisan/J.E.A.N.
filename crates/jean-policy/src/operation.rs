@@ -62,6 +62,8 @@ pub enum OperationKind {
     WorkspaceGoalAccess,
     /// Sending one window's accessibility labels and control state to a model to complete an app goal.
     DesktopGoalObservation,
+    /// Sending a webpage's redacted DOM snapshot and interactive controls to a model to complete a web goal.
+    BrowserGoalObservation,
 }
 
 impl OperationKind {
@@ -84,15 +86,18 @@ impl OperationKind {
             Self::OperateDesktop => "operate_desktop",
             Self::WorkspaceGoalAccess => "workspace_goal_access",
             Self::DesktopGoalObservation => "desktop_goal_observation",
+            Self::BrowserGoalObservation => "browser_goal_observation",
         }
     }
 
-    /// Operations that send workspace contents or live desktop accessibility state to a model
-    /// always require an explicit per-task confirmation and are never remembered in the ledger.
+    /// Operations that send workspace contents, desktop accessibility trees, or webpage DOM state
+    /// to a model always require an explicit per-task confirmation and are never remembered.
     pub const fn requires_explicit_approval(self) -> bool {
         matches!(
             self,
-            Self::WorkspaceGoalAccess | Self::DesktopGoalObservation
+            Self::WorkspaceGoalAccess
+                | Self::DesktopGoalObservation
+                | Self::BrowserGoalObservation
         )
     }
 
@@ -236,4 +241,45 @@ fn write_field(value: &str, out: &mut String) {
     use std::fmt::Write as _;
     let _ = write!(out, "{}#", value.len());
     out.push_str(value);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Decision, Policy, ScriptedPrompt};
+    use jean_protocol::config::PolicyConfig;
+    use jean_store::Store;
+
+    #[test]
+    fn browser_goal_observation_always_requires_explicit_unrememberable_approval() {
+        assert_eq!(
+            OperationKind::BrowserGoalObservation.as_str(),
+            "browser_goal_observation"
+        );
+        assert!(OperationKind::BrowserGoalObservation.requires_explicit_approval());
+        assert!(OperationKind::BrowserGoalObservation.always_requires_approval());
+
+        let store = Store::open_in_memory().unwrap();
+        let cfg = PolicyConfig::default();
+        let policy = Policy::new(cfg);
+        let op = Operation {
+            kind: OperationKind::BrowserGoalObservation,
+            tool_id: Some("browser.local".into()),
+            tier: PolicyTier::Normal,
+            capabilities: vec!["browser_goal_observation".into()],
+            summary: "Send page DOM to model".into(),
+            scope: Scope::new("https://example.com", vec!["inspect".into()]),
+        };
+
+        // Even with allow_remember=true, a second call must still prompt rather than silently pass.
+        let mut first = ScriptedPrompt::approving();
+        let d1 = policy.decide(&op, &store, &mut first).unwrap();
+        assert!(matches!(d1, Decision::Allowed { .. }));
+        assert_eq!(first.asked.len(), 1);
+
+        let mut second = ScriptedPrompt::denying();
+        let d2 = policy.decide(&op, &store, &mut second).unwrap();
+        assert!(matches!(d2, Decision::Denied(_)));
+        assert_eq!(second.asked.len(), 1);
+    }
 }

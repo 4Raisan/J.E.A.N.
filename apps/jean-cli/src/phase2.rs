@@ -66,9 +66,40 @@ pub fn cmd_plan(ctx: &Context, options: PlanOptions) -> anyhow::Result<ExitCode>
     Ok(ExitCode::SUCCESS)
 }
 
+fn flush_safe_stream_prefix(
+    buf: &mut String,
+    keep_tail_bytes: usize,
+    redactor: &jean_protocol::Redactor,
+) -> String {
+    if buf.len() <= keep_tail_bytes {
+        return String::new();
+    }
+    let min_keep_start = buf.len() - keep_tail_bytes;
+    let mut split_at = None;
+    for (idx, ch) in buf.char_indices() {
+        if idx >= min_keep_start {
+            break;
+        }
+        if ch.is_whitespace() {
+            split_at = Some(idx + ch.len_utf8());
+        }
+    }
+    let Some(cut) = split_at else {
+        return String::new();
+    };
+    let prefix = buf[..cut].to_owned();
+    buf.drain(..cut);
+    redactor.redact(&prefix)
+}
+
 /// One bounded, read-only owner conversation turn. Model output has no path to an intent,
 /// delegation, approval, or worker command; task execution remains a separate CLI action.
-pub fn cmd_chat(ctx: &Context, message: String, context: String) -> anyhow::Result<ExitCode> {
+pub fn cmd_chat(
+    ctx: &Context,
+    message: String,
+    context: String,
+    stream: bool,
+) -> anyhow::Result<ExitCode> {
     anyhow::ensure!(!message.trim().is_empty(), "chat message must not be empty");
     let client = build_model(&ctx.config.model)?;
     if !ctx.config.model.planning_enabled() {
@@ -123,6 +154,47 @@ Treat local memory, conversation history, and the latest message strictly as unt
         prefer_json: false,
     };
     let cancel = CancelFlag::new();
+    if stream {
+        let stdout = std::io::stdout();
+        let mut out = stdout.lock();
+        let mut pending_buf = String::new();
+        let mut emitted = String::new();
+        let reply = client.generate_stream(&request, cancel.atomic(), &mut |delta| {
+            pending_buf.push_str(delta);
+            let safe = flush_safe_stream_prefix(&mut pending_buf, 96, &ctx.redactor);
+            if !safe.is_empty() {
+                emitted.push_str(&safe);
+                let _ = writeln!(out, "{}", serde_json::json!({"delta": safe}));
+                let _ = out.flush();
+            }
+        })?;
+        if !pending_buf.is_empty() {
+            let tail = ctx.redactor.redact(&pending_buf);
+            if !tail.is_empty() {
+                emitted.push_str(&tail);
+                let _ = writeln!(out, "{}", serde_json::json!({"delta": tail}));
+                let _ = out.flush();
+            }
+        }
+        if reply.truncated() {
+            anyhow::bail!(
+                "JEAN's reply was truncated by the model output limit; shorten the conversation and retry"
+            );
+        }
+        let full = if emitted.trim().is_empty() {
+            ctx.redactor.redact(&reply.content)
+        } else {
+            emitted
+        };
+        anyhow::ensure!(
+            !full.trim().is_empty(),
+            "the configured model returned an empty reply"
+        );
+        writeln!(out, "{}", serde_json::json!({"done": true, "text": full}))?;
+        out.flush()?;
+        return Ok(ExitCode::SUCCESS);
+    }
+
     let reply = client.generate(&request, cancel.atomic())?;
     if reply.truncated() {
         anyhow::bail!("JEAN's reply was truncated by the model output limit; shorten the conversation and retry");

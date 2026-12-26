@@ -36,7 +36,7 @@
 //! * **Redirects.** `max_redirects(0)`: a 3xx comes back to us as a response and is refused below.
 //!   `ureq` separately never re-attaches an `Authorization` header across a redirect.
 
-use std::io::Read;
+use std::io::{BufRead, BufReader, Read};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
@@ -247,6 +247,190 @@ pub fn send(
     cancel: &AtomicBool,
 ) -> Result<RawResponse> {
     send_inner(target, request, cancel, None)
+}
+
+enum StreamMsg {
+    Line(String),
+    Done(Result<RawResponse>),
+}
+
+impl From<String> for StreamMsg {
+    fn from(line: String) -> Self {
+        Self::Line(line)
+    }
+}
+
+/// Send the request and deliver every newline-delimited body line as it arrives for HTTP 200.
+///
+/// Enforces identical redirect refusal, TLS verification, cancellation, deadline, and cumulative
+/// `max_response_bytes` bounds as [`send`].
+pub fn send_streaming<F>(
+    target: &Target,
+    request: &OutgoingRequest,
+    cancel: &AtomicBool,
+    mut on_line: F,
+) -> Result<RawResponse>
+where
+    F: FnMut(&str),
+{
+    if cancel.load(Ordering::Relaxed) {
+        return Err(ModelError::Cancelled);
+    }
+    let deadline = Instant::now() + request.timeout;
+    let agent = agent_config(request, None).new_agent();
+
+    let worker_agent = agent.clone();
+    let worker_target = target.clone();
+    let worker_request = request.clone();
+    let (tx, rx) = mpsc::channel::<StreamMsg>();
+    std::thread::spawn(move || {
+        let outcome = exchange_streaming(&worker_agent, &worker_target, &worker_request, &tx);
+        let _ = tx.send(StreamMsg::Done(outcome));
+    });
+
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            agent.shutdown();
+            return Err(ModelError::Cancelled);
+        }
+        if Instant::now() >= deadline {
+            agent.shutdown();
+            return Err(ModelError::TimedOut {
+                timeout_secs: request.timeout.as_secs(),
+            });
+        }
+        match rx.recv_timeout(POLL_SLICE) {
+            Ok(StreamMsg::Line(line)) => on_line(&line),
+            Ok(StreamMsg::Done(outcome)) => return outcome,
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                agent.shutdown();
+                return Err(ModelError::Protocol(
+                    "the streaming transport thread ended without producing an answer".to_owned(),
+                ));
+            }
+        }
+    }
+}
+
+fn exchange_streaming(
+    agent: &Agent,
+    target: &Target,
+    request: &OutgoingRequest,
+    tx: &mpsc::Sender<StreamMsg>,
+) -> Result<RawResponse> {
+    let endpoint = target.dial(&request.path);
+    if request.method != "POST" {
+        return Err(ModelError::Protocol(format!(
+            "the model client only sends POST; {method} was asked for",
+            method = request.method
+        )));
+    }
+    let mut builder = agent.post(endpoint.as_str());
+    for (name, value) in &request.headers {
+        builder = builder.header(name.as_str(), value.as_str());
+    }
+
+    let response = builder
+        .send(request.body.as_slice())
+        .map_err(|error| describe(error, target, request))?;
+
+    let status = response.status().as_u16();
+    let headers: Vec<(String, String)> = response
+        .headers()
+        .iter()
+        .map(|(name, value)| {
+            (
+                name.as_str().to_owned(),
+                value.to_str().unwrap_or("<binary>").to_owned(),
+            )
+        })
+        .collect();
+
+    if (300..400).contains(&status) {
+        let location = response
+            .headers()
+            .get("location")
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or("<unset>")
+            .to_owned();
+        return Err(ModelError::Redirect(format!(
+            "{endpoint} answered {status} with Location {location}. This build does not follow \
+             redirects, because one could carry the prompt and the credential to a host the \
+             operator never configured; put the resolved address in model.base_url instead."
+        )));
+    }
+
+    if let Some(declared) = headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("content-length"))
+        .and_then(|(_, v)| v.trim().parse::<usize>().ok())
+    {
+        if declared > request.max_response_bytes {
+            return Err(ModelError::ResponseTooLarge {
+                read: declared,
+                limit: request.max_response_bytes,
+            });
+        }
+    }
+
+    let mut body_handle = response.into_body();
+    if status != 200 {
+        let mut body = Vec::new();
+        body_handle
+            .as_reader()
+            .take(request.max_response_bytes as u64 + 1)
+            .read_to_end(&mut body)
+            .map_err(|error| {
+                ModelError::Protocol(format!(
+                    "reading the response body from {endpoint}: {error}"
+                ))
+            })?;
+        if body.len() > request.max_response_bytes {
+            return Err(ModelError::ResponseTooLarge {
+                read: body.len(),
+                limit: request.max_response_bytes,
+            });
+        }
+        return Ok(RawResponse {
+            status,
+            headers,
+            body,
+        });
+    }
+
+    let mut reader = BufReader::new(
+        body_handle
+            .as_reader()
+            .take(request.max_response_bytes as u64 + 1),
+    );
+    let mut body = Vec::new();
+    let mut line = String::new();
+    loop {
+        line.clear();
+        let n = reader.read_line(&mut line).map_err(|error| {
+            ModelError::Protocol(format!(
+                "streaming the response body from {endpoint}: {error}"
+            ))
+        })?;
+        if n == 0 {
+            break;
+        }
+        if body.len() + n > request.max_response_bytes {
+            return Err(ModelError::ResponseTooLarge {
+                read: body.len() + n,
+                limit: request.max_response_bytes,
+            });
+        }
+        body.extend_from_slice(line.as_bytes());
+        let _ = tx.send(StreamMsg::Line(line.clone()));
+    }
+
+    Ok(RawResponse {
+        status,
+        headers,
+        body,
+    })
 }
 
 /// [`send_inner`] with a pinned test root, for the TLS tests only.

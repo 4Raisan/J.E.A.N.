@@ -90,14 +90,14 @@ impl OpenAiCompatible {
         self.target.join("/chat/completions")
     }
 
-    fn body(&self, request: &ChatRequest) -> Vec<u8> {
+    fn body_with_stream(&self, request: &ChatRequest, stream: bool) -> Vec<u8> {
         let mut payload = json!({
             "model": self.model,
             "messages": [
                 { "role": "system", "content": request.system },
                 { "role": "user", "content": request.user },
             ],
-            "stream": self.stream,
+            "stream": stream,
             "temperature": self.temperature,
             "max_tokens": self.max_output_tokens,
         });
@@ -105,6 +105,10 @@ impl OpenAiCompatible {
             payload["response_format"] = json!({ "type": "json_object" });
         }
         serde_json::to_vec(&payload).unwrap_or_else(|_| b"{}".to_vec())
+    }
+
+    fn body(&self, request: &ChatRequest) -> Vec<u8> {
+        self.body_with_stream(request, self.stream)
     }
 }
 
@@ -176,6 +180,173 @@ impl ModelClient for OpenAiCompatible {
         let mut reply = attempted.value;
         // A provider that echoes its own prompt back (some do, in an error or a debug field) would
         // put the credential in the record. Scrubbing the answer is cheap insurance.
+        reply.content = secret.scrub(&reply.content);
+        reply.elapsed_ms = started.elapsed().as_millis() as u64;
+        reply.attempts = attempted.attempts;
+        Ok(reply)
+    }
+
+    fn generate_stream(
+        &self,
+        request: &ChatRequest,
+        cancel: &AtomicBool,
+        on_delta: &mut dyn FnMut(&str),
+    ) -> Result<ChatReply> {
+        check_prompt_size(request, self.max_prompt_bytes)?;
+        if cancelled(cancel) {
+            return Err(ModelError::Cancelled);
+        }
+
+        let secret = match &self.credential_env {
+            Some(name) => {
+                let secret = Secret::from_env(name);
+                if !secret.is_present() {
+                    return Err(ModelError::MissingCredential {
+                        name: name.to_owned(),
+                    });
+                }
+                secret
+            }
+            None => Secret::absent(""),
+        };
+
+        let started = Instant::now();
+        let body = self.body_with_stream(request, true);
+        let endpoint = format!("{}{}", self.target.display(), self.path());
+        let target = self.target.clone();
+        let path = self.path();
+        let bearer = secret.reveal();
+
+        let attempted = retry_loop(&self.retry_backoff_ms, cancel, |_attempt| {
+            let mut headers = vec![
+                ("Accept".to_owned(), "text/event-stream".to_owned()),
+                ("Content-Type".to_owned(), "application/json".to_owned()),
+            ];
+            if let Some(token) = &bearer {
+                headers.push(("Authorization".to_owned(), format!("Bearer {token}")));
+            }
+            let outgoing = OutgoingRequest {
+                method: "POST",
+                path: path.clone(),
+                headers,
+                body: body.clone(),
+                timeout: self.timeout,
+                max_response_bytes: self.max_response_bytes,
+            };
+            let mut assembled = String::new();
+            let mut finish_reason: Option<String> = None;
+            let mut model_name: Option<String> = None;
+            let mut tokens_used: Option<u64> = None;
+            let mut stream_err: Option<String> = None;
+            let mut emitted_any = false;
+
+            let send_res = crate::http::send_streaming(&target, &outgoing, cancel, |line| {
+                let trimmed = line.trim();
+                let Some(rest) = trimmed.strip_prefix("data:") else {
+                    return;
+                };
+                let rest = rest.trim();
+                if rest.is_empty() || rest == "[DONE]" {
+                    return;
+                }
+                let Ok(value) = serde_json::from_str::<serde_json::Value>(rest) else {
+                    return;
+                };
+                if let Some(msg) = error_message(&value) {
+                    stream_err = Some(msg);
+                    return;
+                }
+                if model_name.is_none() {
+                    model_name = value.get("model").and_then(|m| m.as_str()).map(str::to_owned);
+                }
+                if let Some(total) = value
+                    .get("usage")
+                    .and_then(|u| u.get("total_tokens"))
+                    .and_then(|t| t.as_u64())
+                {
+                    tokens_used = Some(total);
+                }
+                if let Some(choice) = value.get("choices").and_then(|c| c.get(0)) {
+                    if let Some(reason) = choice.get("finish_reason").and_then(|r| r.as_str()) {
+                        finish_reason = Some(reason.to_owned());
+                    }
+                    if let Some(piece) = choice
+                        .get("delta")
+                        .and_then(|d| d.get("content"))
+                        .and_then(|c| c.as_str())
+                    {
+                        if !piece.is_empty() {
+                            let clean = secret.scrub(piece);
+                            assembled.push_str(&clean);
+                            on_delta(&clean);
+                            emitted_any = true;
+                        }
+                    }
+                }
+            });
+
+            let response = match send_res {
+                Ok(resp) => resp,
+                Err(error) => {
+                    let scrubbed = scrub_error(&secret, error);
+                    if emitted_any && scrubbed.is_retryable() {
+                        return Err(ModelError::Protocol(format!(
+                            "stream interrupted after partial output: {scrubbed}"
+                        )));
+                    }
+                    return Err(scrubbed);
+                }
+            };
+            if response.status != 200 {
+                return Err(scrub_error(
+                    &secret,
+                    ModelError::HttpStatus {
+                        status: response.status,
+                        endpoint: endpoint.clone(),
+                        detail: shorten(&response.body_text()),
+                    },
+                ));
+            }
+            if let Some(msg) = stream_err {
+                return Err(scrub_error(
+                    &secret,
+                    ModelError::ResponseShape {
+                        provider: "openai_compatible",
+                        detail: format!("the server reported an error while streaming: {msg}"),
+                    },
+                ));
+            }
+            let body_text = response.body_text();
+            if assembled.is_empty() {
+                if !body_text.contains("data:") && !body_text.trim().is_empty() {
+                    // Fallback: some proxies ignore stream=true and return a single JSON body.
+                    let reply = parse_answer(&body_text, false)
+                        .map_err(|error| scrub_error(&secret, error))?;
+                    let clean = secret.scrub(&reply.content);
+                    if !clean.is_empty() {
+                        on_delta(&clean);
+                    }
+                    return Ok(ChatReply {
+                        content: clean,
+                        ..reply
+                    });
+                }
+                return Err(scrub_error(
+                    &secret,
+                    empty_answer("openai_compatible", &body_text),
+                ));
+            }
+            Ok(ChatReply {
+                content: assembled,
+                model: model_name,
+                finish_reason: finish_reason.or_else(|| Some("length".to_owned())),
+                tokens_used,
+                elapsed_ms: 0,
+                attempts: 0,
+            })
+        })?;
+
+        let mut reply = attempted.value;
         reply.content = secret.scrub(&reply.content);
         reply.elapsed_ms = started.elapsed().as_millis() as u64;
         reply.attempts = attempted.attempts;
@@ -741,5 +912,53 @@ mod tests {
         // Nothing in the reporting path carries the value.
         assert!(!format!("{info:?}").contains("sk-quiet"));
         std::env::remove_var(KEY_REPORTED);
+    }
+
+    #[test]
+    fn generate_stream_emits_incremental_deltas_and_tracks_finish_reason() {
+        let sse = concat!(
+            "data: {\"model\":\"srv-stream\",\"choices\":[{\"delta\":{\"content\":\"Hello \"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"world.\"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"total_tokens\":9}}\n\n",
+            "data: [DONE]\n\n",
+        );
+        let stub = Stub::spawn(chunked_body(sse, 11));
+        let client = OpenAiCompatible::new(&config(&stub.url())).expect("build");
+        let cancel = AtomicBool::new(false);
+        let mut chunks = Vec::new();
+        let reply = client
+            .generate_stream(&ChatRequest::new("s", "u"), &cancel, &mut |d| {
+                chunks.push(d.to_owned());
+            })
+            .expect("streamed reply");
+        assert_eq!(chunks, vec!["Hello ", "world."]);
+        assert_eq!(reply.content, "Hello world.");
+        assert_eq!(reply.finish_reason.as_deref(), Some("stop"));
+        assert_eq!(reply.model.as_deref(), Some("srv-stream"));
+        assert_eq!(reply.tokens_used, Some(9));
+    }
+
+    #[test]
+    fn generate_stream_enforces_size_limit_and_refuses_redirects() {
+        let redirect_stub = Stub::spawn(status_only(
+            302,
+            "Found",
+            r#"{"location":"https://elsewhere.example/v1/chat/completions"}"#,
+        ));
+        let client = OpenAiCompatible::new(&config(&redirect_stub.url())).expect("build");
+        let err = client
+            .generate_stream(&ChatRequest::new("s", "u"), &AtomicBool::new(false), &mut |_| {})
+            .unwrap_err();
+        assert!(matches!(err, ModelError::Redirect(_)), "{err:?}");
+
+        let large_sse = "data: {\"choices\":[{\"delta\":{\"content\":\"aaaaaaaaaa\"}}]}\n\n".repeat(10);
+        let size_stub = Stub::spawn(chunked_body(&large_sse, 13));
+        let mut cfg = config(&size_stub.url());
+        cfg.max_response_bytes = 64;
+        let bounded = OpenAiCompatible::new(&cfg).expect("build bounded");
+        let err = bounded
+            .generate_stream(&ChatRequest::new("s", "u"), &AtomicBool::new(false), &mut |_| {})
+            .unwrap_err();
+        assert!(matches!(err, ModelError::ResponseTooLarge { .. }), "{err:?}");
     }
 }

@@ -155,6 +155,20 @@ pub trait ModelClient: Send + Sync {
     /// Ask for text. The caller supplies the cancellation flag, which is polled between reads.
     fn generate(&self, request: &ChatRequest, cancel: &AtomicBool) -> Result<ChatReply>;
 
+    /// Stream incremental response chunks via `on_delta`, returning the full assembled reply.
+    fn generate_stream(
+        &self,
+        request: &ChatRequest,
+        cancel: &AtomicBool,
+        on_delta: &mut dyn FnMut(&str),
+    ) -> Result<ChatReply> {
+        let reply = self.generate(request, cancel)?;
+        if !reply.content.is_empty() {
+            on_delta(&reply.content);
+        }
+        Ok(reply)
+    }
+
     /// What this client is configured as, for reporting. Never includes a credential value.
     fn info(&self) -> ProviderInfo;
 

@@ -68,14 +68,14 @@ impl Ollama {
         })
     }
 
-    fn body(&self, request: &ChatRequest) -> Vec<u8> {
+    fn body_with_stream(&self, request: &ChatRequest, stream: bool) -> Vec<u8> {
         let payload = json!({
             "model": self.model,
             "messages": [
                 { "role": "system", "content": request.system },
                 { "role": "user", "content": request.user },
             ],
-            "stream": self.stream,
+            "stream": stream,
             "options": {
                 "temperature": self.temperature,
                 "num_predict": self.max_output_tokens,
@@ -90,6 +90,10 @@ impl Ollama {
             payload
         };
         serde_json::to_vec(&payload).unwrap_or_else(|_| b"{}".to_vec())
+    }
+
+    fn body(&self, request: &ChatRequest) -> Vec<u8> {
+        self.body_with_stream(request, self.stream)
     }
 }
 
@@ -129,6 +133,107 @@ impl ModelClient for Ollama {
                 });
             }
             parse_answer(&response.body_text(), self.stream)
+        })?;
+
+        let mut reply = attempted.value;
+        reply.elapsed_ms = started.elapsed().as_millis() as u64;
+        reply.attempts = attempted.attempts;
+        Ok(reply)
+    }
+
+    fn generate_stream(
+        &self,
+        request: &ChatRequest,
+        cancel: &AtomicBool,
+        on_delta: &mut dyn FnMut(&str),
+    ) -> Result<ChatReply> {
+        check_prompt_size(request, self.max_prompt_bytes)?;
+        if cancelled(cancel) {
+            return Err(ModelError::Cancelled);
+        }
+        let started = Instant::now();
+        let body = self.body_with_stream(request, true);
+        let target = self.target.clone();
+
+        let attempted = retry_loop(&self.retry_backoff_ms, cancel, |_attempt| {
+            let outgoing = OutgoingRequest {
+                method: "POST",
+                path: target.join("/api/chat"),
+                headers: vec![("Accept".to_owned(), "application/x-ndjson".to_owned())],
+                body: body.clone(),
+                timeout: self.timeout,
+                max_response_bytes: self.max_response_bytes,
+            };
+            let mut assembled = String::new();
+            let mut finish_reason: Option<String> = None;
+            let mut model_name: Option<String> = None;
+            let mut tokens_used: Option<u64> = None;
+            let mut emitted_any = false;
+
+            let send_res = crate::http::send_streaming(&target, &outgoing, cancel, |line| {
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    return;
+                }
+                let Ok(value) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+                    return;
+                };
+                if let Some(piece) = value
+                    .get("message")
+                    .and_then(|m| m.get("content"))
+                    .and_then(|c| c.as_str())
+                {
+                    if !piece.is_empty() {
+                        assembled.push_str(piece);
+                        on_delta(piece);
+                        emitted_any = true;
+                    }
+                }
+                let (reason, mdl, evals) = provenance(&value);
+                if reason.is_some() {
+                    finish_reason = reason;
+                }
+                if model_name.is_none() {
+                    model_name = mdl;
+                }
+                if evals.is_some() {
+                    tokens_used = evals;
+                }
+            });
+
+            let response = match send_res {
+                Ok(resp) => resp,
+                Err(error) => {
+                    if emitted_any && error.is_retryable() {
+                        return Err(ModelError::Protocol(format!(
+                            "stream interrupted after partial output: {error}"
+                        )));
+                    }
+                    return Err(error);
+                }
+            };
+            if response.status != 200 {
+                return Err(ModelError::HttpStatus {
+                    status: response.status,
+                    endpoint: format!("{}{}", target.display(), target.join("/api/chat")),
+                    detail: shorten(&response.body_text()),
+                });
+            }
+            if assembled.is_empty() {
+                return Err(ModelError::ResponseShape {
+                    provider: "ollama",
+                    detail: "no NDJSON object with message.content was found in the streamed body"
+                        .to_owned(),
+                });
+            }
+            Ok(ChatReply {
+                content: assembled,
+                model: model_name,
+                finish_reason: finish_reason.or_else(|| Some(OLLAMA_DONE_LENGTH.to_owned())),
+                tokens_used,
+                elapsed_ms: 0,
+                attempts: 0,
+            })
         })?;
 
         let mut reply = attempted.value;
@@ -539,5 +644,25 @@ mod tests {
             !client.info().stream,
             "the none provider claims no transport"
         );
+    }
+
+    #[test]
+    fn generate_stream_emits_ndjson_deltas_incrementally() {
+        let ndjson = concat!(
+            "{\"model\":\"llama3\",\"message\":{\"content\":\"Systems \"},\"done\":false}\n",
+            "{\"message\":{\"content\":\"are online.\"},\"done\":true,\"done_reason\":\"stop\",\"eval_count\":7}\n",
+        );
+        let stub = Stub::spawn(crate::stub::chunked_body(ndjson, 9));
+        let client = Ollama::new(&config(&stub.url())).expect("build");
+        let mut chunks = Vec::new();
+        let reply = client
+            .generate_stream(&ChatRequest::new("s", "u"), &AtomicBool::new(false), &mut |d| {
+                chunks.push(d.to_owned());
+            })
+            .expect("streamed ollama reply");
+        assert_eq!(chunks, vec!["Systems ", "are online."]);
+        assert_eq!(reply.content, "Systems are online.");
+        assert_eq!(reply.finish_reason.as_deref(), Some("stop"));
+        assert_eq!(reply.tokens_used, Some(7));
     }
 }

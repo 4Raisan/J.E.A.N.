@@ -52,7 +52,7 @@ pub fn try_concrete(
         if playbook_leaves_window_work(&matched.steps) {
             return Err(window_work_was_not_done());
         }
-        return run_actions(ctx, &actions_from_steps(&matched.steps), prompter);
+        return run_actions(ctx, &actions_from_steps(&matched.steps), prompter, cancel);
     }
 
     let model = if ctx.config.model.planning_enabled() {
@@ -72,7 +72,7 @@ pub fn try_concrete(
             return Err(window_work_was_not_done());
         }
     }
-    let state = run_actions(ctx, &actions_from_strategy(&strategy), prompter)?;
+    let state = run_actions(ctx, &actions_from_strategy(&strategy), prompter, cancel)?;
     if matches!(state, Some(TaskState::Succeeded))
         && jean_protocol::admission::asks_for_a_note(goal)
     {
@@ -141,7 +141,7 @@ fn class_of(strategy: &TaskStrategy) -> StrategyClass {
         TaskStrategy::DirectSteps { .. } => StrategyClass::Direct,
         TaskStrategy::DesktopApp { .. } => StrategyClass::Desktop,
         TaskStrategy::WorkspaceFiles { .. } => StrategyClass::Workspace,
-        TaskStrategy::Browser { .. } => StrategyClass::Browser,
+        TaskStrategy::Browser { .. } | TaskStrategy::BrowserGoal { .. } => StrategyClass::Browser,
         TaskStrategy::Delegate { .. } => StrategyClass::Delegate,
         TaskStrategy::StructuredPlan { .. } => StrategyClass::Plan,
         TaskStrategy::Clarify { .. } => StrategyClass::Clarify,
@@ -151,6 +151,10 @@ fn class_of(strategy: &TaskStrategy) -> StrategyClass {
 enum Action {
     Intent(Intent),
     Browser(BrowserRequest),
+    BrowserGoal {
+        url: String,
+        goal: String,
+    },
     Delegate {
         goal: String,
         worker: Option<String>,
@@ -180,6 +184,10 @@ fn actions_from_strategy(strategy: &TaskStrategy) -> Vec<Action> {
                 Vec::new()
             }
         }
+        TaskStrategy::BrowserGoal { url, goal, .. } => vec![Action::BrowserGoal {
+            url: url.clone(),
+            goal: goal.clone(),
+        }],
         TaskStrategy::Browser {
             url,
             inspect,
@@ -268,6 +276,10 @@ fn actions_from_steps(steps: &[PlaybookStep]) -> Vec<Action> {
                     max_results: None,
                 })))
             }
+            PlaybookStep::BrowserGoal { url, goal } => Some(Action::BrowserGoal {
+                url: url.clone(),
+                goal: goal.clone(),
+            }),
             PlaybookStep::Browser {
                 url,
                 inspect,
@@ -320,6 +332,7 @@ fn run_actions(
     ctx: &mut Context,
     actions: &[Action],
     prompter: &mut dyn Prompter,
+    cancel: &AtomicBool,
 ) -> Result<Option<TaskState>> {
     if actions.is_empty() {
         return Ok(None);
@@ -328,7 +341,7 @@ fn run_actions(
     for action in actions {
         // A later error used to be thrown away when an earlier step had
         // already succeeded. The sequence then reported that success.
-        let state = run_action(ctx, action, prompter)?;
+        let state = run_action(ctx, action, prompter, cancel)?;
         match jean_protocol::admission::after_step(state) {
             jean_protocol::admission::AfterStep::KeepGoing => last = Some(state),
             jean_protocol::admission::AfterStep::Stop(state) => return Ok(Some(state)),
@@ -341,10 +354,26 @@ fn run_action(
     ctx: &mut Context,
     action: &Action,
     prompter: &mut dyn Prompter,
+    cancel: &AtomicBool,
 ) -> Result<TaskState> {
     match action {
         Action::Intent(intent) => Ok(intent::execute(ctx, intent, prompter)?.state),
         Action::Browser(request) => Ok(browser::run(ctx, request, prompter)?.state),
+        Action::BrowserGoal { url, goal } => {
+            let model = crate::build_model(&ctx.config.model)?;
+            let scope =
+                workspace_dir(ctx).map(|path| jean_protocol::admission::scope_for_path(&path));
+            Ok(browser::run_interactive_goal(
+                ctx,
+                model.as_ref(),
+                url,
+                goal,
+                scope.as_deref(),
+                prompter,
+                cancel,
+            )?
+            .state)
+        }
         Action::Delegate { goal, worker } => {
             let Some(workspace) = workspace_dir(ctx) else {
                 return Err(crate::error::CoreError::Intent {
