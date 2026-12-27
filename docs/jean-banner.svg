@@ -1,0 +1,55 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="310" viewBox="0 0 1200 310" role="img" aria-labelledby="title desc">
+<title id="title">J.E.A.N. — The AI Companion</title>
+<desc id="desc">A Windows desktop companion for voice, memory and supervised tasks. A cyan ring surrounds a speech waveform.</desc>
+<defs>
+ <radialGradient id="halo"><stop stop-color="#087b96" stop-opacity=".6"/><stop offset="1" stop-color="#07111f" stop-opacity="0"/></radialGradient>
+ <linearGradient id="line"><stop stop-color="#50eee6"/><stop offset="1" stop-color="#9990ff"/></linearGradient>
+ <pattern id="dots" width="24" height="24" patternUnits="userSpaceOnUse"><circle cx="4" cy="4" r="1" fill="#a5d1ff" opacity=".15"/></pattern>
+</defs>
+<rect width="1200" height="310" rx="22" fill="#081221"/>
+<rect width="1200" height="310" rx="22" fill="url(#dots)"/>
+<g font-family="Segoe UI, Arial, sans-serif">
+<circle cx="964" cy="155" r="305" fill="url(#halo)"/>
+<path d="M58 51h36" stroke="#5af0df" stroke-width="3"/>
+<text x="108" y="57" font-size="16" font-weight="600" fill="#5af0df" letter-spacing="2.8">WINDOWS   /   DESKTOP COMPANION</text>
+<text x="52" y="166" font-size="106" font-weight="700" fill="#f6faff" letter-spacing="5">J.E.A.N.</text>
+<text x="59" y="213" font-size="26" font-weight="400" fill="#d7e6fa" letter-spacing="0">Give a goal by voice or text. Check what happened.</text>
+<text x="60" y="269" font-size="16" font-weight="600" fill="#b8abff" letter-spacing="2.5">RUST     /     PYQT6     /     SQLITE</text>
+<g transform="translate(957 155)" fill="none">
+<circle r="143" stroke="#5af0df" stroke-width="1" opacity="0.55" stroke-dasharray="4 9"/>
+<circle r="132" stroke="#5af0df" stroke-width="1" opacity="0.5" stroke-dasharray="none"/>
+<circle r="122" stroke="#5af0df" stroke-width="5" opacity="0.85" stroke-dasharray="1 4"/>
+<circle r="114" stroke="#5af0df" stroke-width="2" opacity="1" stroke-dasharray="165 14 40 16"/>
+<circle r="107" stroke="#5af0df" stroke-width="1" opacity="0.5" stroke-dasharray="none"/>
+<circle r="89" stroke="#5af0df" stroke-width="1" opacity="0.6" stroke-dasharray="3 6"/>
+<ellipse rx="94" ry="44" transform="rotate(0)" stroke="#45d9f9" opacity=".18"/>
+<ellipse rx="94" ry="44" transform="rotate(15)" stroke="#45d9f9" opacity=".18"/>
+<ellipse rx="94" ry="44" transform="rotate(30)" stroke="#45d9f9" opacity=".18"/>
+<ellipse rx="94" ry="44" transform="rotate(45)" stroke="#45d9f9" opacity=".18"/>
+<ellipse rx="94" ry="44" transform="rotate(60)" stroke="#45d9f9" opacity=".18"/>
+<ellipse rx="94" ry="44" transform="rotate(75)" stroke="#45d9f9" opacity=".18"/>
+<ellipse rx="94" ry="44" transform="rotate(90)" stroke="#45d9f9" opacity=".18"/>
+<ellipse rx="94" ry="44" transform="rotate(105)" stroke="#45d9f9" opacity=".18"/>
+<ellipse rx="94" ry="44" transform="rotate(120)" stroke="#45d9f9" opacity=".18"/>
+<ellipse rx="94" ry="44" transform="rotate(135)" stroke="#45d9f9" opacity=".18"/>
+<ellipse rx="94" ry="44" transform="rotate(150)" stroke="#45d9f9" opacity=".18"/>
+<ellipse rx="94" ry="44" transform="rotate(165)" stroke="#45d9f9" opacity=".18"/>
+<circle r="73" fill="#07182a" stroke="#4fbfcf" stroke-opacity=".5"/>
+<path d="M-54 -4v8" stroke="#5af0df" stroke-width="5" stroke-linecap="round"/>
+<path d="M-45 -9v18" stroke="#5af0df" stroke-width="5" stroke-linecap="round"/>
+<path d="M-36 -17v34" stroke="#5af0df" stroke-width="5" stroke-linecap="round"/>
+<path d="M-27 -8v16" stroke="#5af0df" stroke-width="5" stroke-linecap="round"/>
+<path d="M-18 -31v62" stroke="#5af0df" stroke-width="5" stroke-linecap="round"/>
+<path d="M-9 -52v104" stroke="#5af0df" stroke-width="5" stroke-linecap="round"/>
+<path d="M0 -24v48" stroke="#5af0df" stroke-width="5" stroke-linecap="round"/>
+<path d="M9 -12v24" stroke="#b8abff" stroke-width="5" stroke-linecap="round"/>
+<path d="M18 -36v72" stroke="#b8abff" stroke-width="5" stroke-linecap="round"/>
+<path d="M27 -21v42" stroke="#b8abff" stroke-width="5" stroke-linecap="round"/>
+<path d="M36 -9v18" stroke="#b8abff" stroke-width="5" stroke-linecap="round"/>
+<path d="M45 -15v30" stroke="#b8abff" stroke-width="5" stroke-linecap="round"/>
+<path d="M54 -4v8" stroke="#b8abff" stroke-width="5" stroke-linecap="round"/>
+<path d="M-237 0h134M103 0h119" stroke="url(#line)" opacity=".7"/>
+<circle cx="-132" r="5" fill="#5af0df"/><circle cx="132" r="5" fill="#b8abff"/>
+</g>
+</g>
+</svg>
