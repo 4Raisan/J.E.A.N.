@@ -1047,7 +1047,9 @@ pub fn dream(
     }
 
     // Phase 2: Consolidate unconsolidated episodes deterministically.
-    let episodes = ctx.store.unconsolidated_episodes(scope, 100)?;
+    // The store interprets None as every workspace. A global dream owns only
+    // the empty scope, so filter before applying the batch limit.
+    let episodes = ctx.store.unconsolidated_episodes(Some(clean_scope), 100)?;
     let episodes_scanned = episodes.len() as i64;
     let mut notes_created = 0i64;
     let mut notes_updated = 0i64;
@@ -1177,7 +1179,9 @@ pub fn dream(
     let mut model_summary = String::new();
     if let Some(model) = client {
         if !episodes.is_empty() && !cancel.load(Ordering::Relaxed) {
-            if let Ok(Some(deep)) = run_deep_dream_model(ctx, model, scope, &episodes, cancel) {
+            if let Ok(Some(deep)) = run_deep_dream_model(
+                ctx, model, Some(clean_scope), &episodes, cancel,
+            ) {
                 mode = "model_assisted".to_owned();
                 model_summary = deep.summary;
                 // Durable notes are extracted from original episodes above.
@@ -1251,7 +1255,7 @@ pub fn dream(
     let (_decayed, archived) = ctx.store.decay_stale_memory_notes(stale_before, 8, 15)?;
     let notes_archived = archived as i64;
 
-    // Mark scanned episodes consolidated.
+    // Leave every other workspace pending for its own cycle.
     let ep_ids: Vec<String> = episodes.iter().map(|e| e.id.clone()).collect();
     let _ = ctx.store.mark_episodes_consolidated(&ep_ids)?;
 
@@ -1989,6 +1993,91 @@ mod tests {
     }
 
     #[test]
+    fn global_dream_leaves_workspace_batches_pending_across_restarts() {
+        // Context::for_test normally uses an in-memory store. Reopen a real
+        // database here so the second batch must survive a process restart.
+        let (mut ctx, dir) = temp_ctx("scope-queue");
+        let open_store = || {
+            jean_store::Store::open(
+                &dir.join("jean.db"),
+                "WAL",
+                std::time::Duration::from_secs(5),
+            ).unwrap()
+        };
+        ctx.store = open_store();
+        let cancel = AtomicBool::new(false);
+        for n in 0..101 {
+            observe_episode(
+                &ctx,
+                "observation",
+                Some("alpha"),
+                &format!("Workspace observation {n}"),
+                "workspace",
+                60,
+                None,
+            )
+            .unwrap()
+            .unwrap();
+        }
+        observe_episode(
+            &ctx,
+            "observation",
+            Some("beta"),
+            "Other workspace",
+            "other",
+            60,
+            None,
+        )
+        .unwrap()
+        .unwrap();
+        observe_episode(
+            &ctx,
+            "conversation",
+            None,
+            "My editor is Vim",
+            "chat",
+            70,
+            None,
+        )
+        .unwrap()
+        .unwrap();
+
+        let global = dream(&ctx, None, None, &cancel).unwrap();
+        assert_eq!(global.cycle.episodes_scanned, 1);
+        assert_eq!(
+            ctx.store
+                .unconsolidated_episodes(Some("alpha"), 200)
+                .unwrap()
+                .len(),
+            101
+        );
+        let first = dream(&ctx, None, Some("alpha"), &cancel).unwrap();
+        assert_eq!(first.cycle.episodes_scanned, 100);
+        drop(ctx);
+
+        let mut ctx = Context::for_test(&dir);
+        ctx.store = open_store();
+        let second = dream(&ctx, None, Some("alpha"), &cancel).unwrap();
+        assert_eq!(second.cycle.episodes_scanned, 1);
+        assert_eq!(
+            dream(&ctx, None, None, &cancel)
+                .unwrap()
+                .cycle
+                .episodes_scanned,
+            0
+        );
+        let other = dream(&ctx, None, Some("beta"), &cancel).unwrap();
+        assert_eq!(other.cycle.episodes_scanned, 1);
+        assert!(ctx
+            .store
+            .unconsolidated_episodes(None, 200)
+            .unwrap()
+            .is_empty());
+        drop(ctx);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn dreaming_learns_from_verified_runs_without_false_recovery_or_repeat_credit() {
         let (ctx, dir) = temp_ctx("learning-benchmark");
         observe_episode(&ctx, "task_failure", None, "Calendar synchronization failed", "manual", 70, None).unwrap();
@@ -2156,7 +2245,12 @@ mod tests {
             None,
         )
         .unwrap();
-        let report = dream(&ctx, Some(&deep_model), None, &AtomicBool::new(false)).unwrap();
+        let report = dream(
+            &ctx,
+            Some(&deep_model),
+            Some(r"C:\work\beta"),
+            &AtomicBool::new(false),
+        ).unwrap();
         assert!(!report.updated_skills.is_empty());
         // Model-proposed links are not verified evidence.
         let proposal = ctx.store.get_knowledge_skill("adaptive-web-form-probe").unwrap().unwrap();
