@@ -1,8 +1,4 @@
-"""Build the J.E.A.N. setup and portable packages for this version.
-
-Windows executables are not produced here. The Windows files are the Inno
-script plus the payload. The Linux file is a setup script.
-"""
+"""Build the Windows installer and ZIP, or the Linux setup script."""
 
 from __future__ import annotations
 
@@ -50,6 +46,8 @@ def load_uv_spec():
 
 def download(url: str, dest: Path, sha256: str) -> None:
     dest.parent.mkdir(parents=True, exist_ok=True)
+    if dest.is_file() and hashlib.sha256(dest.read_bytes()).hexdigest() == sha256:
+        return
     request = urllib.request.Request(url, headers={"User-Agent": "JEAN-setup"})
     with urllib.request.urlopen(request, timeout=300) as response:
         data = response.read()
@@ -194,43 +192,82 @@ exec /bin/sh "$dest/tools/install/bootstrap.sh"
     dest.chmod(0o755)
 
 
-SETUP_CMD = """@echo off
-setlocal
-cd /d "%~dp0"
-powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0tools\\install\\bootstrap.ps1"
-exit /b %errorlevel%
-"""
-
-
-def portable_cmd() -> str:
-    return (ROOT / "Open JEAN Desktop.cmd").read_text(encoding="utf-8")
-
-
-def main() -> None:
-    DIST.mkdir(parents=True, exist_ok=True)
+def windows_release():
+    import argparse
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--candidate", action="store_true", help="allow local untagged builds")
+    parser.add_argument("--wheel-cache", type=Path)
+    args = parser.parse_args()
+    if not args.candidate:
+        tag = subprocess.check_output(["git", "describe", "--tags", "--exact-match"], text=True).strip()
+        if tag != "v" + VERSION or subprocess.check_output(["git", "status", "--porcelain"]):
+            raise SystemExit("release requires a clean checkout of v" + VERSION)
+    subprocess.run(["cargo", "build", "--locked", "--release", "-p", "jean-cli",
+                    "-p", "jean-tray", "-j", "2"], cwd=ROOT, check=True)
+    binaries = Path(os.getenv("CARGO_TARGET_DIR", ROOT / "target")) / "release"
     cache = DIST / "cache"
-    cache.mkdir(parents=True, exist_ok=True)
-    specs = load_uv_spec()
-    windows_archive = cache / "uv-windows.zip"
-    linux_archive = cache / "uv-linux.tar.gz"
-    download(specs["windows"]["url"], windows_archive, specs["windows"]["sha256"])
-    download(specs["linux"]["url"], linux_archive, specs["linux"]["sha256"])
-    windows_uv = extract_uv(windows_archive, cache / "uv-windows")
-    linux_uv = extract_uv(linux_archive, cache / "uv-linux")
-    windows_wheels = cache / "wheels-windows"
-    linux_wheels = cache / "wheels-linux"
-    download_wheels(linux_uv, windows_wheels, "windows")
-    download_wheels(linux_uv, linux_wheels, "linux")
-    windows_app = stage_app("windows", windows_uv, windows_wheels)
-    linux_app = stage_app("linux", linux_uv, linux_wheels)
-    setup_zip = DIST / f"{PREFIX}-setup.zip"
-    portable_zip = DIST / f"{PREFIX}-portable.zip"
-    setup_sh = DIST / f"{PREFIX}-setup.sh"
-    write_zip(windows_app, setup_zip, {f"{PREFIX}-setup.cmd": SETUP_CMD})
-    write_zip(windows_app, portable_zip, {f"{PREFIX}-portable.cmd": portable_cmd()})
-    write_linux_setup(linux_app, setup_sh)
-    for path in (setup_zip, portable_zip, setup_sh):
-        print(f"{path} {path.stat().st_size}")
+    spec = load_uv_spec()["windows"]
+    archive = cache / "uv-windows.zip"
+    download(spec["url"], archive, spec["sha256"])
+    uv = extract_uv(archive, cache / "uv-windows-release")
+    with tempfile.TemporaryDirectory(dir=DIST) as tmp:
+        app = Path(tmp) / "payload"
+        app.mkdir()
+        for name in ("jean", "jean-tray"):
+            exe = binaries / (name + ".exe")
+            if not exe.is_file() or subprocess.check_output([exe, "--version"], text=True).strip() != f"{name} {VERSION}":
+                raise SystemExit(f"missing or incorrect binary: {exe}")
+            shutil.copy2(exe, app)
+        tracked = subprocess.check_output(["git", "ls-files", "-z", "--", *COPY_DIRS],
+                                          cwd=ROOT).decode().strip("\0").split("\0")
+        manifest = json.loads((INSTALL / "dependencies.json").read_text(encoding="utf-8"))
+        required = next(d["check"]["paths"] for d in manifest["dependencies"] if d["id"] == "desktop-files")
+        for rel in set(COPY_FILES + tracked + ["tools/install/restore_memory.py"]):
+            path = Path(rel)
+            if rel not in COPY_FILES and (path.suffix.lower() not in {".py", ".cmd", ".ps1", ".png"}
+                                          and rel not in {"tools/install/VERSION", "tools/install/dependencies.json",
+                                                          "9 - Local Whisper and Windows Speech/LICENSE"}):
+                continue
+            if skip(path) or path.name.startswith("test_") or path.name == "package_release.py":
+                continue
+            (app / path.parent).mkdir(parents=True, exist_ok=True)
+            shutil.copy2(ROOT / path, app / path)
+        for rel in required + ["tools/install/bootstrap.ps1", "tools/install/heal.py"]:
+            if not (app / rel).is_file():
+                raise SystemExit(f"missing dependency: {rel}")
+        (app / "bundled/uv").mkdir()
+        shutil.copy2(uv, app / "bundled/uv/uv.exe")
+        wheels = app / "bundled/wheels"
+        command = [sys.executable, "-m", "pip", "download", "--require-hashes", "--no-deps",
+                   "--only-binary=:all:", "--platform", "win_amd64", "--python-version", "312",
+                   "--dest", str(wheels), "-r", str(INSTALL / "windows-wheels.txt")]
+        if args.wheel_cache:
+            command.extend(["--no-index", "--find-links", str(args.wheel_cache)])
+        subprocess.run(command, check=True)
+        portable = DIST / f"{PREFIX}-portable.zip"
+        installer = DIST / f"{PREFIX}-setup.exe"
+        write_zip(app, portable, {})
+        iscc = shutil.which("ISCC") or Path(os.environ["LOCALAPPDATA"]) / "Programs/Inno Setup 6/ISCC.exe"
+        subprocess.run([iscc, "/Qp", f"/O{DIST}", f"/DReleaseVersion={VERSION}",
+                        f"/DPayload={app}", INSTALL / "jean.iss"], check=True)
+        sums = "".join(f"{hashlib.sha256(p.read_bytes()).hexdigest()}  {p.name}\n"
+                       for p in (portable, installer))
+        (DIST / "SHA256SUMS.txt").write_text(sums, encoding="ascii")
+        print(sums)
+
+
+def main():
+    DIST.mkdir(exist_ok=True)
+    if sys.platform == "win32":
+        return windows_release()
+    cache = DIST / "cache"
+    spec = load_uv_spec()["linux"]
+    archive = cache / "uv-linux.tar.gz"
+    download(spec["url"], archive, spec["sha256"])
+    uv = extract_uv(archive, cache / "uv-linux")
+    wheels = cache / "wheels-linux"
+    download_wheels(uv, wheels, "linux")
+    write_linux_setup(stage_app("linux", uv, wheels), DIST / f"{PREFIX}-setup.sh")
 
 
 if __name__ == "__main__":
