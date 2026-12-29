@@ -29,11 +29,13 @@ impl Store {
             coalesce((SELECT group_concat(task_id) FROM playbook_evidence WHERE playbook_id=p.id AND revision=p.version),'no current proof'),p.updated_at_ms
             FROM playbooks p WHERE p.scope=?1
           UNION ALL SELECT 'dream',d.id,d.summary,d.mode,d.episodes_scanned,
-            coalesce((SELECT group_concat(episode_id) FROM dream_decisions WHERE cycle_id=d.id),'no episodes'),d.created_at_ms
+            coalesce((SELECT group_concat(episode_id || ' ' || reason, char(10)) FROM dream_decisions WHERE cycle_id=d.id),'no episodes'),d.created_at_ms
             FROM dream_cycles d WHERE d.scope=?1
           UNION ALL SELECT 'run',r.task_id,t.goal,coalesce(t.outcome,t.state),
             (SELECT count(*) FROM learning_steps WHERE run_id=r.task_id AND proven=1),
-            r.verifier || ' · ' || coalesce(t.outcome_detail,'pending'),t.updated_at_ms
+            r.verifier || ' · ' || coalesce(t.outcome_detail,'pending') || char(10) ||
+              (SELECT group_concat(target || ' [' || verifier || '] ' || coalesce(proof_task,'no proof'),char(10))
+               FROM learning_steps WHERE run_id=r.task_id),t.updated_at_ms
             FROM learning_runs r JOIN tasks t ON r.task_id=t.id WHERE r.scope=?1
           UNION ALL SELECT 'audit',cast(seq AS TEXT),action,kind,0,item_id,at_ms FROM memory_edits WHERE scope=?1
           ORDER BY 7 DESC,2";
