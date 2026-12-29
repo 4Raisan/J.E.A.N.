@@ -1,12 +1,14 @@
 """Summarize paired runs, resampling tasks rather than correlated repeats."""
 import json
 import math
+import sys
 from pathlib import Path
 from statistics import median
 
 import numpy as np
 
-rows = json.loads(Path(__file__).with_name("results.json").read_text())["rows"]
+source = Path(sys.argv[1]) if len(sys.argv)>1 else Path(__file__).with_name("results.json")
+rows = json.loads(source.read_text())["rows"]
 modes = ("off", "recall", "dream")
 index = {(r["case"], r["repeat"], r["mode"]): r for r in rows}
 assert len(index) == len(rows) == 270
