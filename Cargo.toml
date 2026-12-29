@@ -88,7 +88,7 @@ regex = "1"
 # `functions` registers the redactor as a SQLite scalar so the search index redacts
 # at the schema level; `hooks` supplies the progress callback that bounds search
 # work. Both are features of this same crate — no new package, no download.
-rusqlite = { version = "0.41.1", features = ["bundled", "functions", "hooks"] }
+rusqlite = { version = "0.41.1", features = ["bundled", "functions", "hooks", "backup"] }
 serde = { version = "1.0.229", features = ["derive"] }
 sysinfo = { version = "=0.40.1", default-features = false, features = ["system"] }
 serde_json = "1.0.154"

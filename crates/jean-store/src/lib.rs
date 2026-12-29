@@ -56,6 +56,9 @@ pub use reminders::{ReminderRecord, MAX_REMINDER_MESSAGE_CHARS};
 
 #[derive(Debug, Error)]
 pub enum StoreError {
+    #[error("memory upgrade failed (backup path {path}): {reason}")]
+    Upgrade { path: String, reason: String },
+
     #[error("sqlite error at {context}: {source}")]
     Sqlite {
         context: &'static str,
@@ -562,10 +565,47 @@ impl Store {
         Ok(store)
     }
 
+    /// Hold the writer reservation while a separate reader snapshots committed WAL pages.
+    fn snapshot(path: &str, version: i64) -> Result<String> {
+        let source = std::path::Path::new(path);
+        let dir = source.with_file_name("backups");
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let file = dir.join(format!(
+            "memory-v{version}-{stamp}-{}.db",
+            std::process::id()
+        ));
+        let name = file.display().to_string();
+        let save = || -> std::result::Result<(), Box<dyn std::error::Error>> {
+            std::fs::create_dir_all(&dir)?;
+            std::fs::File::create_new(&file)?;
+            let reader =
+                Connection::open_with_flags(source, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+            let mut copy = Connection::open(&file)?;
+            rusqlite::backup::Backup::new(&reader, &mut copy)?.run_to_completion(
+                256,
+                std::time::Duration::from_millis(5),
+                None,
+            )?;
+            let check: String = copy.query_row("PRAGMA integrity_check", [], |r| r.get(0))?;
+            let original: i64 = copy.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+            if check != "ok" || original != version {
+                return Err("backup failed integrity or version check".into());
+            }
+            Ok(())
+        };
+        save().map_err(|e| StoreError::Upgrade {
+            path: name.clone(),
+            reason: e.to_string(),
+        })?;
+        Ok(name)
+    }
+
     /// Apply every migration above the current `user_version`.
     ///
-    /// Each step runs in its own transaction and bumps `user_version` on
-    /// success, so a crash partway through resumes at the right place.
+    /// All pending steps commit together after the snapshot verifies.
     fn migrate(&mut self) -> Result<()> {
         // Serialize two processes starting on an empty data dir. A DEFERRED
         // transaction does not take a write lock until the first write, so
@@ -587,21 +627,44 @@ impl Store {
             return Err(StoreError::FromTheFuture { found: current });
         }
 
-        for m in MIGRATIONS {
-            if (m.version as i64) <= current {
-                continue;
+        let backup = match tx.path() {
+            Some(path)
+                if !path.is_empty()
+                    && current < SCHEMA_VERSION as i64
+                    && (current > 0
+                        || tx
+                            .query_row("SELECT EXISTS(SELECT 1 FROM sqlite_schema)", [], |r| {
+                                r.get::<_, bool>(0)
+                            })
+                            .map_err(StoreError::sqlite("check existing schema"))?) =>
+            {
+                Some(Self::snapshot(path, current)?)
             }
-            tx.execute_batch(m.sql).map_err(|e| StoreError::Sqlite {
-                context: "migration",
-                source: e,
-            })?;
-            tx.execute_batch(&format!("PRAGMA user_version = {};", m.version))
-                .map_err(StoreError::sqlite("set user_version"))?;
-            tracing::debug!(version = m.version, name = m.name, "applied migration");
-        }
+            _ => None,
+        };
+        let upgrade = || -> Result<()> {
+            for m in MIGRATIONS {
+                if (m.version as i64) <= current {
+                    continue;
+                }
+                tx.execute_batch(m.sql).map_err(|e| StoreError::Sqlite {
+                    context: "migration",
+                    source: e,
+                })?;
+                tx.execute_batch(&format!("PRAGMA user_version = {};", m.version))
+                    .map_err(StoreError::sqlite("set user_version"))?;
+                tracing::debug!(version = m.version, name = m.name, "applied migration");
+            }
 
-        tx.commit().map_err(StoreError::sqlite("commit"))?;
-        Ok(())
+            tx.commit().map_err(StoreError::sqlite("commit"))
+        };
+        upgrade().map_err(|e| match backup {
+            Some(path) => StoreError::Upgrade {
+                path,
+                reason: e.to_string(),
+            },
+            None => e,
+        })
     }
 
     pub fn schema_version(&self) -> Result<i64> {

@@ -53,6 +53,39 @@ fn a_fresh_database_is_migrated_to_the_current_version() {
 }
 
 #[test]
+fn migration_requires_one_verified_snapshot_including_committed_wal_pages() {
+    let dir = temp_db("snapshot");
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("jean.db");
+    let backups = dir.join("backups");
+    let original = Connection::open(&path).unwrap();
+    original.execute_batch("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;").unwrap();
+    register_index_functions(&original).unwrap();
+    for migration in MIGRATIONS.iter().take(8) {
+        original.execute_batch(migration.sql).unwrap();
+    }
+    original.execute_batch("PRAGMA user_version=8; CREATE TABLE probe(value TEXT);
+                            INSERT INTO probe VALUES ('keep me');").unwrap();
+    std::fs::write(&backups, "blocked").unwrap();
+    assert!(matches!(Store::open(&path, "WAL", Duration::from_secs(5)), Err(StoreError::Upgrade { .. })));
+    let verify = |conn: &Connection| {
+        assert_eq!(conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), 8);
+        assert_eq!(conn.query_row("SELECT value FROM probe", [], |r| r.get::<_, String>(0)).unwrap(), "keep me");
+    };
+    verify(&original);
+    std::fs::remove_file(&backups).unwrap();
+    for _ in 0..2 {
+        assert_eq!(Store::open(&path, "WAL", Duration::from_secs(5)).unwrap().schema_version().unwrap(), SCHEMA_VERSION as i64);
+    }
+    let copies: Vec<_> = std::fs::read_dir(backups).unwrap()
+        .map(|entry| entry.unwrap().path()).collect();
+    assert_eq!(copies.len(), 1);
+    verify(&Connection::open(&copies[0]).unwrap());
+    drop(original);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn opening_twice_does_not_reapply_migrations() {
     let path = temp_db("reopen");
     {
