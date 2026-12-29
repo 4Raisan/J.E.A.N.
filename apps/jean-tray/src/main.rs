@@ -14,6 +14,13 @@ const OPEN_OVERLAY_ID: &str = "open-overlay";
 const QUIT_ID: &str = "quit";
 
 fn main() -> Result<()> {
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--version")) {
+        println!(
+            "jean-tray {}",
+            include_str!("../../../tools/install/VERSION").trim()
+        );
+        return Ok(());
+    }
     let tray = build_tray(menu())?;
     let mut owned_children = Vec::new();
 

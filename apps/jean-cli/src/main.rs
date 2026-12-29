@@ -97,7 +97,7 @@ mod spoken_reply;
 #[derive(Parser)]
 #[command(
     name = "jean",
-    version,
+    version = include_str!("../../../tools/install/VERSION").trim(),
     about = "J.E.A.N. — run registered tools under supervision and keep an honest record of what happened.",
     long_about = None
 )]

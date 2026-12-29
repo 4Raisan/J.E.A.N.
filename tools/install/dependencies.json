@@ -1,5 +1,4 @@
 {
-  "version": "0.1.0-beta.3",
   "dependencies": [
     {
       "id": "desktop-files",
@@ -116,7 +115,7 @@
     {
       "id": "voice-capture",
       "title": "Microphone capture packages",
-      "critical": true,
+      "critical": false,
       "size": "large",
       "platforms": ["windows", "linux"],
       "needed_because": "voice_capture.py imports sounddevice and numpy, and the desktop launches it with uv run --offline.",
@@ -131,7 +130,7 @@
     {
       "id": "whisper-packages",
       "title": "Whisper packages",
-      "critical": true,
+      "critical": false,
       "size": "large",
       "platforms": ["windows", "linux"],
       "needed_because": "The desktop default recognizer is project 9, launched with uv run --offline.",
@@ -146,7 +145,7 @@
     {
       "id": "whisper-model",
       "title": "Whisper base.en model",
-      "critical": true,
+      "critical": false,
       "size": "large",
       "platforms": ["windows", "linux"],
       "needed_because": "speech.py refuses to transcribe until base.en model.bin is on disk.",
