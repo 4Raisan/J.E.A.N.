@@ -16,6 +16,10 @@ J.E.A.N. is a Windows desktop assistant that takes requests by voice or text. It
 
 On `main`, **Simple** keeps the ring and basic controls visible. Select **Pro** for workspace, model and task controls. Use **Talk** or **Shift + Caps Lock** for voice input. You can type while you configure a microphone or model.
 
+## Memory changes on main
+
+The combined Beta 6 and 6.1 work is available in source only. **Opening an older profile with this code upgrades it to schema 10.** Keep the backup and matching older executable. See [memory review and recovery](docs/architecture.md#learning-and-memory-review) and [evaluation results](tools/learning-bench/README.md). No new binary release accompanies these changes.
+
 ## What can I ask?
 
 | Goal | Example | What to check |

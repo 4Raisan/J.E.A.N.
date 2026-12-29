@@ -18,7 +18,17 @@ For example, launching an editor can satisfy “Open the editor.” A request to
 
 ## What persists
 
-The default database is `%LOCALAPPDATA%\JEAN\jean.db`. SQLite uses WAL for storage and FTS5 for search. The [migration list](../crates/jean-store/src/migrations.rs) defines schema 9, introduced in Beta 5 for verified learning and quarantine. Older clients reject it.
+The default database is `%LOCALAPPDATA%\JEAN\jean.db`. SQLite uses WAL for storage and FTS5 for search. The [migration list](../crates/jean-store/src/migrations.rs) now defines schema 10. Beta 5 introduced schema 9 for evidence and quarantine. Schema 10 adds durable execution and step records, retry ancestry, dream candidates, review history and local undo. Older clients reject newer databases. Stop the desktop and tray and restore a matching snapshot before downgrading.
+
+## Learning and memory review
+
+Direct and replayed step lists create a parent task before execution. The supported step checks cover verified window launches, file matches, process snapshots and browser results. Each step needs a distinct proven child task. A clock reading, an unchecked command, or a delegated workflow returning only an exit status gives no verified parent credit. Replay the same logical operation with `jean playbook run NAME --retry-of RUN_ID` only after checking the target. This flag groups evidence and does not make side effects safe to repeat.
+
+Dreaming pages through eligible tasks without episodes, then selects pending episodes in one scope. Durable candidates can match a later run. SQLite savepoints group evidence claims, counter updates, reflections and acknowledgement. Optional model suggestions run after the writer is released. A proposal has no verified credit. Changing or undoing playbook steps starts a new revision.
+
+Open **More → Memory** or use `jean memory review`. Enter a workspace scope to switch away from the global view. Review sources and evidence counts before changing a fact or note. Correct and Forget keep one reversible edit per item on this device. Restore reverses forgetting. Undo reverses the last review edit. These are not secure erasure operations. Existing backups can retain earlier text. The audit records IDs and actions separately from undo text.
+
+The [paired learning evaluation](../tools/learning-bench/README.md) measures local file routing and lists its limits.
 
 From Beta 5.1 the store reserves the SQLite writer lock, reads the version and snapshots an existing older database through a second read-only connection. SQLite online backup includes committed WAL pages. Integrity and version checks must pass before migrations run in one transaction. Failures include the backup path. Fresh and current databases skip the snapshot. See [offline rollback](../RELEASES.md#roll-back-a-database-upgrade).
 
