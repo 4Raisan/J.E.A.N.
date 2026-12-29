@@ -1,5 +1,4 @@
 """Exercise the real CLI in a disposable profile. Set JEAN_TEST_EXE to the candidate."""
-import json
 import os
 from pathlib import Path
 import subprocess

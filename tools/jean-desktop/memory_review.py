@@ -27,6 +27,7 @@ class MemoryReview(QDialog):
         self.reload = QPushButton("Load memory")
         self.reload.clicked.connect(self.refresh)
         self.scope.returnPressed.connect(self.refresh)
+        self.scope.textEdited.connect(lambda _: self.table.setCurrentCell(-1, -1))
         bar.addWidget(self.scope)
         bar.addWidget(self.reload)
         layout.addLayout(bar)

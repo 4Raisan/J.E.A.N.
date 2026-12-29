@@ -561,41 +561,90 @@ mod tests {
 }
 
 
-fn github_query(query:&str)->bool {
-    let compact=query.to_ascii_lowercase().replace([' ', '-', '_'], "");
-    matches!(compact.as_str(),"github"|"githubprofile"|"githubusername"|"githubaccount"|"githubhandle"|"githuburl"|"ghprofile"|"ghusername")
+fn github_query(query: &str) -> bool {
+    let compact = query.to_ascii_lowercase().replace([' ', '-', '_'], "");
+    matches!(
+        compact.as_str(),
+        "github"
+            | "githubprofile"
+            | "githubusername"
+            | "githubaccount"
+            | "githubhandle"
+            | "githuburl"
+            | "ghprofile"
+            | "ghusername"
+    )
 }
 
-fn github_answer(ctx:&Context, scope:Option<&str>)->anyhow::Result<String>{
-    let mut accounts=std::collections::BTreeMap::new();
+fn github_answer(ctx: &Context, scope: Option<&str>) -> anyhow::Result<String> {
+    let mut accounts = std::collections::BTreeMap::new();
     for bucket in [scope.unwrap_or(""), ""] {
-        let rows=ctx.store.review_memory(bucket)?;
+        let rows = ctx.store.review_memory(bucket)?;
         for row in rows.as_array().into_iter().flatten() {
-            if row["status"]!="active" || !(row["kind"]=="fact" || row["kind"]=="note") {continue}
-            let text=row["text"].as_str().unwrap_or_default().to_lowercase().replace("git hub","github");
-            if text.contains("expired") || text.contains("former") || text.contains("used to") {continue}
-            let mut name=None;
-            for prefix in ["github.com/","github username","github handle","github account","github profile","github is ","github:","gh profile"] {
-                if let Some((_,tail))=text.split_once(prefix) {
-                    let rest=tail.trim_start_matches([' ',':','=']);
-                    let rest=rest.strip_prefix("is ").unwrap_or(rest).trim_start_matches('@');
-                    let token=rest.split(|c:char|!c.is_ascii_alphanumeric() && c!='-').next().unwrap_or("");
-                    if !token.is_empty() && token.len()<=39 && !token.starts_with('-') && !token.ends_with('-')
-                        && !matches!(token,"is"|"unknown"|"https"|"http"|"was"|"not"|"my"|"the")
-                        && !rest[token.len()..].trim_matches([' ','.','/']).contains('/') {
-                        name=Some(token.to_string());
+            if row["status"] != "active" || !(row["kind"] == "fact" || row["kind"] == "note") {
+                continue;
+            }
+            let text = row["text"]
+                .as_str()
+                .unwrap_or_default()
+                .to_lowercase()
+                .replace("git hub", "github");
+            if text.contains("expired") || text.contains("former") || text.contains("used to") {
+                continue;
+            }
+            let mut name = None;
+            for prefix in [
+                "github.com/",
+                "github username",
+                "github handle",
+                "github account",
+                "github profile",
+                "github is ",
+                "github:",
+                "gh profile",
+            ] {
+                if let Some((_, tail)) = text.split_once(prefix) {
+                    let rest = tail.trim_start_matches([' ', ':', '=']);
+                    let rest = rest
+                        .strip_prefix("is ")
+                        .unwrap_or(rest)
+                        .trim_start_matches('@');
+                    let token = rest
+                        .split(|c: char| !c.is_ascii_alphanumeric() && c != '-')
+                        .next()
+                        .unwrap_or("");
+                    if !token.is_empty()
+                        && token.len() <= 39
+                        && !token.starts_with('-')
+                        && !token.ends_with('-')
+                        && !matches!(
+                            token,
+                            "is" | "unknown" | "https" | "http" | "was" | "not" | "my" | "the"
+                        )
+                        && !rest[token.len()..]
+                            .trim_matches([' ', '.', '/'])
+                            .contains('/')
+                    {
+                        name = Some(token.to_string());
                     }
                     break;
                 }
             }
-            if let Some(user)=name {accounts.insert(user,row["id"].as_str().unwrap_or_default().to_owned());}
+            if let Some(user) = name {
+                accounts.insert(user, row["id"].as_str().unwrap_or_default().to_owned());
+            }
         }
-        if !accounts.is_empty() || bucket.is_empty(){break}
+        if !accounts.is_empty() || bucket.is_empty() {
+            break;
+        }
     }
-    Ok(match accounts.len(){
-        0=>"I don't know your current GitHub profile.".into(),
-        1=>{let (user,id)=accounts.into_iter().next().unwrap(); format!("Your GitHub profile is https://github.com/{user} (source {id}).")},
-        _=>"I found conflicting GitHub accounts. Which username is current?".into(),
+    Ok(match accounts.len() {
+        0 => "I don't know your current GitHub profile.".into(),
+        1 => {
+            let (user, id) = accounts.into_iter().next().unwrap();
+            format!("Your GitHub profile is https://github.com/{user} (source {id}).")
+        }
+        _ => "I found conflicting GitHub accounts. Which username is current?".into(),
     })
 }
 
@@ -604,19 +653,47 @@ mod review_tests {
     use super::*;
     #[test]
     fn github_profile_is_scoped_current_and_unambiguous() {
-        let ctx=Context::for_test(&std::env::temp_dir());
-        for alias in ["git hub profile","GitHub username","GH profile","GitHub account"] {
+        let ctx = Context::for_test(&std::env::temp_dir());
+        for alias in [
+            "git hub profile",
+            "GitHub username",
+            "GH profile",
+            "GitHub account",
+        ] {
             assert!(github_query(alias));
         }
-        ctx.store.add_saved_fact("personal","GitHub username is old-user",Some("alpha")).unwrap();
-        assert!(github_answer(&ctx,None).unwrap().contains("don't know"));
-        assert!(github_answer(&ctx,Some("beta")).unwrap().contains("don't know"));
-        ctx.store.update_saved_fact("personal","My GitHub profile is https://github.com/new-user").unwrap();
-        let active=github_answer(&ctx,Some("alpha")).unwrap();
-        assert!(active.contains("new-user") && active.contains("personal") && !active.contains("old-user"));
-        ctx.store.add_saved_fact("stale","GitHub username is old-user (expired)",Some("alpha")).unwrap();
-        assert_eq!(github_answer(&ctx,Some("alpha")).unwrap(),active);
-        ctx.store.add_saved_fact("conflict","GitHub handle @other",Some("alpha")).unwrap();
-        assert!(github_answer(&ctx,Some("alpha")).unwrap().contains("conflicting"));
+        ctx.store
+            .add_saved_fact("personal", "GitHub username is old-user", Some("alpha"))
+            .unwrap();
+        assert!(github_answer(&ctx, None).unwrap().contains("don't know"));
+        assert!(github_answer(&ctx, Some("beta"))
+            .unwrap()
+            .contains("don't know"));
+        ctx.store
+            .update_saved_fact(
+                "personal",
+                "My GitHub profile is https://github.com/new-user",
+            )
+            .unwrap();
+        let active = github_answer(&ctx, Some("alpha")).unwrap();
+        assert!(
+            active.contains("new-user")
+                && active.contains("personal")
+                && !active.contains("old-user")
+        );
+        ctx.store
+            .add_saved_fact(
+                "stale",
+                "GitHub username is old-user (expired)",
+                Some("alpha"),
+            )
+            .unwrap();
+        assert_eq!(github_answer(&ctx, Some("alpha")).unwrap(), active);
+        ctx.store
+            .add_saved_fact("conflict", "GitHub handle @other", Some("alpha"))
+            .unwrap();
+        assert!(github_answer(&ctx, Some("alpha"))
+            .unwrap()
+            .contains("conflicting"));
     }
 }
