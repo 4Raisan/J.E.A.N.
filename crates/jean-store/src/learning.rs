@@ -174,6 +174,24 @@ impl Store {
         Ok(proven)
     }
 
+    pub fn hidden_skill_ids(&self) -> Result<std::collections::BTreeSet<String>> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT DISTINCT l.target_id FROM memory_links l
+            LEFT JOIN memory_notes n ON n.id=l.source_id
+            WHERE l.source_kind='note' AND l.target_kind='skill' AND l.relation='generalizes'
+              AND (n.id IS NULL OR n.status='archived' OR EXISTS(
+                  SELECT 1 FROM memory_undo u WHERE u.kind='note' AND u.item_id=l.source_id))",
+            )
+            .map_err(StoreError::sqlite("prepare hidden skills"))?;
+        let rows = stmt
+            .query_map([], |r| r.get(0))
+            .map_err(StoreError::sqlite("query hidden skills"))?;
+        rows.collect::<rusqlite::Result<_>>()
+            .map_err(StoreError::sqlite("read hidden skills"))
+    }
+
     pub fn pending_dream_tasks(&self, scope: &str) -> Result<Vec<TaskRecord>> {
         let mut stmt=self.conn.prepare("SELECT t.id FROM tasks t LEFT JOIN learning_runs r ON r.task_id=t.id
             WHERE coalesce(r.scope,'')=?1 AND ((t.state='succeeded' AND t.outcome='proven') OR t.state='failed')
@@ -216,7 +234,7 @@ impl Store {
     pub fn dream_decision(&self, episode: &str, cycle: &str, reason: &str) -> Result<()> {
         self.conn
             .execute(
-                "INSERT OR IGNORE INTO dream_decisions VALUES(?1,?2,?3)",
+                "INSERT INTO dream_decisions VALUES(?1,?2,?3) ON CONFLICT(episode_id) DO UPDATE SET reason=excluded.reason,cycle_id=excluded.cycle_id",
                 params![episode, cycle, reason],
             )
             .map_err(StoreError::sqlite("dream decision"))?;

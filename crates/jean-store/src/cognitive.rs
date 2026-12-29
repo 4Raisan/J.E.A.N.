@@ -298,6 +298,9 @@ impl Store {
                                 consolidated, created_at_ms, last_recalled_ms, recall_count
                          FROM memory_episodes
                          WHERE consolidated = 0 AND scope = ?1
+                           AND NOT EXISTS (SELECT 1 FROM tasks t WHERE t.id=memory_episodes.task_id
+                               AND memory_episodes.kind IN ('task_success','task_failure')
+                               AND t.state IN ('queued','planning','awaiting_approval','running','verifying'))
                          ORDER BY created_at_ms ASC, rowid ASC LIMIT ?2",
                     )
                     .map_err(StoreError::sqlite("prepare unconsolidated episodes"))?;

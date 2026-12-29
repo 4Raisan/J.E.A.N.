@@ -200,6 +200,9 @@ impl RecalledMemory {
                 break;
             }
         }
+        if !out.contains("\n- ") {
+            return String::new();
+        }
         out.push_str("---END TRANSFERRED HINTS---");
         out
     }
@@ -566,6 +569,8 @@ pub fn recall_context(
     }
 
     recalled.skills.retain(|s| s.verified_successes > 0 && skill_goal_matches(query, &s.abstract_pattern));
+    let hidden = ctx.store.hidden_skill_ids()?;
+    recalled.skills.retain(|s| !hidden.contains(&s.id));
     bound_transfer(&mut recalled, scope, query);
     let _ = max_chars;
     Ok(recalled)
@@ -638,17 +643,32 @@ pub fn recall_for_transfer(
     let query_tags = extract_intent_tags(goal);
     recalled.skills.retain(|s| s.domain == target_domain && s.verified_successes > 0 && skill_goal_matches(goal, &s.abstract_pattern)
         && (query_tags.is_empty() || tags_overlap_sufficient(&query_tags, &s.applicability_tags, &s.domain)));
+    // Context recall intentionally includes recent personal facts. Transfer
+    // is narrower: global popularity and graph adjacency are not relevance.
+    recalled.notes.clear();
+    recalled.facts.clear();
+    recalled.episodes.clear();
+    recalled.playbooks.retain(|pb| pb.verified_successes>0 && skill_goal_matches(
+        goal, &format!("Goal: {} | playbook", pb.display_name)));
+    let hidden = ctx.store.hidden_skill_ids()?;
+    recalled.skills.retain(|s| !hidden.contains(&s.id));
+    if recalled.skills.is_empty() {
+        recalled.transferred_notes.clear();
+    }
     bound_transfer(&mut recalled, current_scope, goal);
     Ok(recalled)
 }
 
 // A cross-workspace hint can name a method, never the originating target,
 // personal account, path, arbitrary lesson text or step arguments.
-fn bound_transfer(recalled:&mut RecalledMemory,scope:Option<&str>,goal:&str) {
+fn bound_transfer(recalled: &mut RecalledMemory, scope: Option<&str>, goal: &str) {
     let here = scope.filter(|s| !s.is_empty()).unwrap_or("global");
     for skill in &mut recalled.skills {
         if serde_json::from_str::<Vec<String>>(&skill.source_scopes).unwrap_or_default() != [here]
-            || ["github.com/", "my github", "my email", "@"].iter().any(|word|skill.abstract_pattern.to_lowercase().contains(word)) {
+            || ["github.com/", "my github", "my email", "@"]
+                .iter()
+                .any(|word| skill.abstract_pattern.to_lowercase().contains(word))
+        {
             skill.title = format!("Verified {} procedure", skill.domain);
             let method = match skill.domain.as_str() {
                 "web" => "Inspect live controls, apply the requested change and compare the resulting page.",
@@ -971,16 +991,46 @@ fn goal_terms(goal: &str) -> Vec<String> {
 }
 
 fn skill_goal_matches(goal: &str, pattern: &str) -> bool {
-    let Some(stored_goal) = pattern.strip_prefix("Goal: ").and_then(|p| p.split(" | ").next()) else { return false };
+    let Some(stored_goal) = pattern
+        .strip_prefix("Goal: ")
+        .and_then(|p| p.split(" | ").next())
+    else {
+        return false;
+    };
     let a = goal_terms(goal);
     let b = goal_terms(stored_goal);
-    let months = ["january","february","march","april","may","june","july","august","september","october","november","december"];
+    let months = [
+        "january",
+        "february",
+        "march",
+        "april",
+        "may",
+        "june",
+        "july",
+        "august",
+        "september",
+        "october",
+        "november",
+        "december",
+    ];
     let month = |terms: &[String]| months.iter().position(|m| terms.iter().any(|t| t == m));
-    if matches!((month(&a),month(&b)), (Some(x),Some(y)) if x != y) {
+    if month(&a) != month(&b) {
         return false;
     }
-    for word in ["calendar","calculator"] {
-        if a.iter().any(|t| t == word) != b.iter().any(|t| t == word) { return false; }
+    for word in ["calendar", "calculator"] {
+        if a.iter().any(|t| t == word) != b.iter().any(|t| t == word) {
+            return false;
+        }
+    }
+    let constraints = |terms: &[String]| {
+        terms
+            .iter()
+            .filter(|term| term.chars().any(|c| c.is_ascii_digit()))
+            .cloned()
+            .collect::<BTreeSet<_>>()
+    };
+    if constraints(&a) != constraints(&b) {
+        return false;
     }
     let hits = a.iter().filter(|t| b.contains(t)).count();
     let smaller = a.len().min(b.len());
@@ -1093,9 +1143,17 @@ pub fn dream(
     let mut updated_notes = Vec::new();
 
     let mut seen_runs = BTreeSet::new();
+    let mut handled = Vec::new();
     for ep in &episodes {
+        // A producer may still be verifying a run. Keep its episode pending.
+        if matches!(ep.kind.as_str(), "task_success"|"task_failure") {
+            if let Some(id) = ep.task_id.as_deref() {
+                if ctx.store.task(id)?.is_some_and(|t| t.is_in_flight()) {continue}
+            }
+        }
+        handled.push(ep.id.clone());
         let reason = match ep.kind.as_str() {
-            "task_success" => "Checked stored task outcome and distinct-run evidence",
+            "task_success" => "Excluded from credit without independent run proof",
             "task_failure" => "Reviewed failure without success credit",
             _ => "Reviewed for durable notes without execution credit",
         };
@@ -1134,6 +1192,12 @@ pub fn dream(
         if ep.kind == "task_success" && task.state == TaskState::Succeeded
             && task.outcome.as_deref() == Some("proven") && seen_runs.insert(id) {
             let ids = ctx.store.matching_runs(&task, clean_scope)?;
+            let decision = match ids.len() {
+                0 => "Excluded duplicate, child or different workspace",
+                1 => "Stored proof, waiting for a distinct compatible run",
+                _ => "Matched distinct verified runs, existing credits retained",
+            };
+            ctx.store.dream_decision(&ep.id, &cycle_id, decision)?;
             if ids.len() >= 2 {
                 task_success_groups.insert((task.goal, task.tool_id), ids);
             }
@@ -1216,8 +1280,7 @@ pub fn dream(
         }
     }
 
-    let ep_ids: Vec<String> = episodes.iter().map(|e| e.id.clone()).collect();
-    ctx.store.mark_episodes_consolidated(&ep_ids)?;
+    ctx.store.mark_episodes_consolidated(&handled)?;
     batch.commit()?;
     // Never hold the SQLite writer while waiting for an optional model.
     // Similar text alone must never supersede a distinct fact.
@@ -2122,30 +2185,75 @@ mod tests {
     }
 
     #[test]
+    fn transfer_does_not_offer_recent_procedures_for_an_unrelated_request() {
+        let (ctx, dir) = temp_ctx("irrelevant");
+        let note = NewMemoryNote {
+            id: "other".into(),
+            category: "procedure".into(),
+            scope: String::new(),
+            topic_key: "routing".into(),
+            text: "File photos in the design library".into(),
+            confidence: 99,
+            salience: 99,
+            origin: "task_reflection".into(),
+        };
+        ctx.store.upsert_memory_note(&note).unwrap();
+        let hints = recall_for_transfer(
+            &ctx,
+            "File April supplier invoices",
+            "workspace",
+            None,
+            1600,
+        )
+        .unwrap();
+        assert!(hints.render_transfer_prompt_block(1600).is_empty());
+        assert!(!skill_goal_matches(
+            "File April supplier invoices",
+            "Goal: File supplier invoices | route"
+        ));
+        assert!(!skill_goal_matches(
+            "File report 2026",
+            "Goal: File report 2025 | route"
+        ));
+        drop(ctx);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn separated_runs_survive_batch_limits_and_rollbacks() {
         let (ctx, dir) = temp_ctx("separate-runs");
         let cancel = AtomicBool::new(false);
         let goal = "Filter dynamic product catalog and extract rows";
-        verified_run(&ctx,"run-one",goal);
-        let first = dream(&ctx,None,None,&cancel).unwrap();
+        verified_run(&ctx, "run-one", goal);
+        let first = dream(&ctx, None, None, &cancel).unwrap();
         assert!(first.updated_skills.is_empty());
         for i in 0..51 {
-            verified_run(&ctx,&format!("extra-{i}"),&format!("Review unrelated folder {i}"));
+            verified_run(
+                &ctx,
+                &format!("extra-{i}"),
+                &format!("Review unrelated folder {i}"),
+            );
         }
-        let page = dream(&ctx,None,None,&cancel).unwrap();
-        assert_eq!(page.cycle.tasks_scanned,50);
-        verified_run(&ctx,"run-two",goal);
+        let page = dream(&ctx, None, None, &cancel).unwrap();
+        assert_eq!(page.cycle.tasks_scanned, 50);
+        verified_run(&ctx, "run-two", goal);
         {
             let _interrupted = ctx.store.learning_batch().unwrap();
-            let next = dream(&ctx,None,None,&cancel).unwrap();
-            assert_eq!(next.cycle.tasks_scanned,2);
-            assert_eq!(next.updated_skills[0].verified_successes,2);
+            let next = dream(&ctx, None, None, &cancel).unwrap();
+            assert_eq!(next.cycle.tasks_scanned, 2);
+            assert_eq!(next.updated_skills[0].verified_successes, 2);
         }
-        let retried = dream(&ctx,None,None,&cancel).unwrap();
-        assert_eq!(retried.cycle.tasks_scanned,2);
-        assert_eq!(retried.updated_skills[0].verified_successes,2);
-        assert!(!skill_goal_matches("Open calendar","Goal: Open Calculator | launch"));
-        assert!(!skill_goal_matches("Download April supplier invoice","Goal: Download May supplier invoice | export"));
+        let retried = dream(&ctx, None, None, &cancel).unwrap();
+        assert_eq!(retried.cycle.tasks_scanned, 2);
+        assert_eq!(retried.updated_skills[0].verified_successes, 2);
+        assert!(!skill_goal_matches(
+            "Open calendar",
+            "Goal: Open Calculator | launch"
+        ));
+        assert!(!skill_goal_matches(
+            "Download April supplier invoice",
+            "Goal: Download May supplier invoice | export"
+        ));
         drop(ctx);
         let _ = std::fs::remove_dir_all(dir);
     }
