@@ -495,6 +495,10 @@ def run_heal(manifest: dict, root: Path, data_dir: Path, machine: Machine) -> li
                 False, False, True, "skipped on this system", dep["recommendation"],
             ))
             continue
+        if dep["id"] in {"whisper-packages", "whisper-model", "rapidocr"} and os.getenv("JEAN_SETUP_EXTRAS") != "1":
+            items.append(Item(dep["id"], dep["title"], False, False, False, False, True,
+                              "set JEAN_SETUP_EXTRAS=1 to install", dep["recommendation"]))
+            continue
         before_ok, detail = CHECKS[dep["check"]["kind"]](dep, ctx)
         repaired = False
         repair_error = ""
