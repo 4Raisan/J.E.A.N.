@@ -1,0 +1,47 @@
+name: Windows packages
+on:
+  push:
+    tags: ['v*-beta.*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-2022
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Locate Inno Setup 6
+        shell: pwsh
+        run: |
+          $folder = "${env:ProgramFiles(x86)}\Inno Setup 6"
+          if (!(Test-Path "$folder\ISCC.exe")) { throw "Missing Inno Setup 6" }
+          $folder | Out-File -Append $env:GITHUB_PATH
+      - run: cargo test --locked -p jean-store --lib -j 2
+      - run: python -m unittest discover -s tools/install
+      - name: Build from tag or create a manual candidate
+        shell: pwsh
+        run: |
+          if ($env:GITHUB_REF_TYPE -eq "tag") {
+            if ($env:GITHUB_REF_NAME -ne ("v" + (Get-Content tools/install/VERSION -Raw).Trim())) { throw "Version mismatch" }
+            python tools/install/package_release.py
+          } else {
+            python tools/install/package_release.py --candidate
+          }
+      - run: python tools/install/test_windows_release.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: JEAN-Windows-x64
+          if-no-files-found: error
+          path: |
+            dist/*-portable.zip
+            dist/*-setup.exe
+            dist/SHA256SUMS.txt
