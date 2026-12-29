@@ -32,6 +32,8 @@ Total estimate is 26–40 developer days. Re-estimate after the first migration 
 
 ## 2. Beta 6 · Reliable task evidence
 
+Follow the [combined Beta 6 and 6.1 plan](jean-beta-6-combined.md) for one implementation cycle and one acceptance report. The findings below describe the original Beta 5 baseline. Commit 02c2615 fixed global dreams consuming workspace episodes.
+
 **Finding.** [Direct steps](../apps/jean-cli/src/desktop_request.rs#L551) pass no task ID to a [learner](../crates/jean-core/src/playbooks.rs#L404) that requires one. [Playbook replay](../apps/jean-cli/src/playbook.rs#L287) has a similar gap. The [dream loop](../crates/jean-core/src/dream.rs#L1050) can fetch episodes from all workspaces, skip task evidence outside the current scope and then mark the whole batch consolidated. Repeated runs are grouped only within one batch. A later match can therefore be missed.
 
 1. Assign a durable run ID to direct execution and replay. Store the goal, scope, target, verifier and outcome. Require evidence for every material step before crediting the run. A successful process exit alone is insufficient.
