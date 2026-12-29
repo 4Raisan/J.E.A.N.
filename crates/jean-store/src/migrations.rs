@@ -27,7 +27,7 @@ pub struct Migration {
 /// Hard-coded rather than derived so a truncated or reordered list is caught by
 /// the `schema_version_matches_the_last_migration` test instead of silently
 /// leaving databases half-migrated.
-pub const SCHEMA_VERSION: u32 = 9;
+pub const SCHEMA_VERSION: u32 = 10;
 
 /// Every migration, oldest first.
 pub const MIGRATIONS: &[Migration] = &[
@@ -75,6 +75,11 @@ pub const MIGRATIONS: &[Migration] = &[
         version: 9,
         name: "verified_learning",
         sql: V9_VERIFIED_LEARNING,
+    },
+    Migration {
+        version: 10,
+        name: "learning_runs_and_review",
+        sql: include_str!("learning.sql"),
     },
 ];
 

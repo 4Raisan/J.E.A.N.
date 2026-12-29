@@ -420,10 +420,7 @@ impl Store {
         if ids.is_empty() {
             return Ok(0);
         }
-        let tx = self
-            .conn
-            .unchecked_transaction()
-            .map_err(StoreError::sqlite("begin mark consolidated"))?;
+        let tx = self.learning_write()?;
         let mut updated = 0usize;
         for id in ids {
             updated += tx
@@ -482,10 +479,7 @@ impl Store {
         let salience = note.salience.clamp(0, 100);
         let now = now_ms();
 
-        let tx = self
-            .conn
-            .unchecked_transaction()
-            .map_err(StoreError::sqlite("begin upsert memory note"))?;
+        let tx = self.learning_write()?;
 
         // 1) Exact match in active notes for this scope → reinforce instead of duplicating.
         let exact = tx
@@ -771,10 +765,7 @@ impl Store {
     ) -> Result<(usize, usize)> {
         let decay = decay_points.clamp(1, 25);
         let threshold = archive_threshold.clamp(0, 50);
-        let tx = self
-            .conn
-            .unchecked_transaction()
-            .map_err(StoreError::sqlite("begin decay memory notes"))?;
+        let tx = self.learning_write()?;
         let decayed = tx
             .execute(
                 "UPDATE memory_notes
@@ -910,10 +901,7 @@ impl Store {
         valid_json_payload(&pb.steps_json, "playbook steps")?;
 
         let now = now_ms();
-        let tx = self
-            .conn
-            .unchecked_transaction()
-            .map_err(StoreError::sqlite("begin save playbook"))?;
+        let tx = self.learning_write()?;
 
         let existing = tx
             .query_row(
@@ -966,6 +954,9 @@ impl Store {
                 parameters_json: pb.parameters_json.clone(),
                 steps_json: pb.steps_json.clone(),
                 version: next_version,
+                verified_successes: if changed { 0 } else { prev.verified_successes },
+                failures: if changed { 0 } else { prev.failures },
+                last_used_ms: if changed { None } else { prev.last_used_ms },
                 previous_steps_json: prev_steps,
                 source: source.to_owned(),
                 updated_at_ms: now,
@@ -1147,7 +1138,7 @@ impl Store {
             .execute(
                 "UPDATE playbooks
                  SET steps_json = ?2, previous_steps_json = NULL,
-                     version = MAX(1, version - 1), updated_at_ms = ?3
+                     version = version + 1, updated_at_ms = ?3
                  WHERE id = ?1",
                 params![existing.id, prev_steps, now],
             )
@@ -1194,15 +1185,14 @@ impl Store {
         let notes = credential_floor().redact(notes.trim());
         let notes: String = notes.chars().take(500).collect();
         let now = now_ms();
-        let tx = self
-            .conn
-            .unchecked_transaction()
-            .map_err(StoreError::sqlite("begin record playbook run"))?;
+        let tx = self.learning_write()?;
         if outcome == "verified_success" {
             let claimed = if let Some(task_id) = task_id {
                 tx.execute(
                     "INSERT OR IGNORE INTO playbook_evidence(task_id,playbook_id,recorded_at_ms)
-                     SELECT id,?2,?3 FROM tasks WHERE id=?1 AND state='succeeded' AND outcome='proven'",
+                     SELECT id,?2,?3 FROM tasks WHERE id=?1 AND state='succeeded' AND outcome='proven'
+                     AND NOT EXISTS (SELECT 1 FROM learning_runs r JOIN playbooks p ON p.id=?2
+                         WHERE r.task_id=?1 AND r.revision IS NOT NULL AND r.revision<>p.version)",
                     params![task_id, playbook_id, now],
                 ).map_err(StoreError::sqlite("claim playbook evidence"))?
             } else { 0 };
@@ -1320,10 +1310,7 @@ impl Store {
         let confidence = skill.confidence.clamp(0, if task_id.is_some() { 90 } else { 50 });
         let now = now_ms();
 
-        let tx = self
-            .conn
-            .unchecked_transaction()
-            .map_err(StoreError::sqlite("begin upsert knowledge skill"))?;
+        let tx = self.learning_write()?;
 
         // Claim and update in one transaction. A proposal with no run is
         // searchable for inspection but can never reinforce another skill.
@@ -2256,7 +2243,8 @@ mod tests {
         assert_eq!(found[0].verified_successes, 1);
 
         let restored = store.undo_playbook("morning-check").unwrap().unwrap();
-        assert_eq!(restored.version, 1);
+        assert_eq!(restored.version, 3);
+        assert_eq!(restored.verified_successes, 0);
         assert!(restored.steps_json.contains("sri-lanka"));
         assert!(!restored.steps_json.contains("gmail"));
     }

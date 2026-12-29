@@ -37,6 +37,9 @@ use rusqlite::{params, Connection, OptionalExtension};
 use thiserror::Error;
 
 pub mod cognitive;
+mod learning;
+mod review;
+pub use learning::LearningBatch;
 pub mod memory;
 pub mod migrations;
 pub mod reminders;
@@ -836,10 +839,7 @@ impl Store {
     ///
     /// This is the only path that changes `tasks.state`.
     pub fn transition(&self, id: &str, to: TaskState, reason: Option<&str>) -> Result<TaskRecord> {
-        let tx = self
-            .conn
-            .unchecked_transaction()
-            .map_err(StoreError::sqlite("begin transition"))?;
+        let tx = self.learning_write()?;
 
         let current: TaskRecord = tx
             .query_row(
