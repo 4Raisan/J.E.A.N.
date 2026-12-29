@@ -1230,6 +1230,16 @@ class Overlay(QWidget):
     def listening_summary(self):
         return model_settings.LISTENERS.get(self.backend, self.backend)
 
+    def show_memory_review(self):
+        from memory_review import MemoryReview
+        if not getattr(self, "memory_review", None):
+            self.memory_review = MemoryReview(self, EXE)
+        else:
+            self.memory_review.refresh()
+        self.memory_review.show()
+        self.memory_review.raise_()
+        self.memory_review.activateWindow()
+
     def show_settings(self):
         if self.settings_dialog is None:
             self.settings_dialog = SettingsDialog(self)
@@ -1506,6 +1516,7 @@ class Overlay(QWidget):
         self.more_menu.addSeparator()
         self.more_menu.addAction("Work in an app…", self._work_in_app)
         self.more_menu.addAction("Work in a workspace…", self._work_in_workspace)
+        self.more_menu.addAction("Memory…", self.show_memory_review)
         self.more_menu.addAction("Dream && consolidate memory", self._trigger_dream_menu)
         self.more_menu.addAction("Known playbooks", self._show_playbooks_menu)
         self.more_menu.addSeparator()
