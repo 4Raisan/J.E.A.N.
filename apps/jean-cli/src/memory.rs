@@ -25,6 +25,21 @@ pub enum History {
     after_help = "Examples:\n  jean memory add \"Use Rust\" --scope project-a\n  jean memory list --scope project-a\n  jean memory update ID \"Use stable Rust\"\n  jean memory forget ID\nNo scope selects global facts only; --scope includes global plus that project."
 )]
 pub enum Memory {
+    /// Inspect one scope, including evidence, decisions and reversible edits.
+    Review {
+        #[arg(long, default_value = "")]
+        scope: String,
+    },
+    /// Apply one reversible change to a local fact or note.
+    Edit {
+        kind: String,
+        id: String,
+        action: String,
+        #[arg(long, default_value = "")]
+        scope: String,
+        #[arg(long, allow_hyphen_values = true)]
+        text: Option<String>,
+    },
     Add {
         text: String,
         #[arg(long)]
@@ -214,6 +229,13 @@ pub fn history(ctx: &mut Context, command: History) -> anyhow::Result<ExitCode> 
 }
 pub fn facts(ctx: &mut Context, command: Memory) -> anyhow::Result<ExitCode> {
     match command {
+        Memory::Review { scope } => println!("{}", ctx.store.review_memory(&scope)?),
+        Memory::Edit { kind, id, action, scope, text } => {
+            let clean = text.as_deref().map(|t|ctx.redactor.redact(t));
+            anyhow::ensure!(clean.as_deref()==text.as_deref(),"Correction contains sensitive text");
+            ctx.store.edit_memory(&kind,&id,&scope,&action,text.as_deref())?;
+            println!("Memory updated");
+        }
         Memory::Add { text, scope } => match memory::add_fact(ctx, &text, scope.as_deref())? {
             FactAddOutcome::Created(f) => {
                 println!("created");
@@ -250,6 +272,10 @@ pub fn facts(ctx: &mut Context, command: Memory) -> anyhow::Result<ExitCode> {
             spoken,
             personal,
         } => {
+            if personal && github_query(&query) {
+                println!("{}", terminal(&github_answer(ctx,scope.as_deref())?));
+                return Ok(ExitCode::SUCCESS);
+            }
             let recalled = if personal {
                 let mut matches = dream::RecalledMemory::default();
                 for hit in ctx.store.search_saved_facts(&query, scope.as_deref(), 3)? {
@@ -269,7 +295,15 @@ pub fn facts(ctx: &mut Context, command: Memory) -> anyhow::Result<ExitCode> {
                     dream::DEFAULT_RECALL_CHARS,
                 )?
             };
-            if spoken {
+            if personal && spoken {
+                let source = recalled.facts.first().map(|x| &x.id)
+                    .or_else(|| recalled.notes.first().map(|x| &x.id));
+                if let Some(id) = source {
+                    println!("{} (source {})", terminal(&recalled.render_spoken_summary()),terminal(id));
+                } else {
+                    println!("I don't have a matching active memory.");
+                }
+            } else if spoken {
                 println!("{}", terminal(&recalled.render_spoken_summary()));
             } else if recalled.is_empty() {
                 println!("No matching memories.");
@@ -523,5 +557,66 @@ mod tests {
         assert!(!text.chars().any(char::is_control));
         assert!(!text.contains('\u{202e}'));
         assert!(terminal(&"\x1b".repeat(5000)).len() <= 2051);
+    }
+}
+
+
+fn github_query(query:&str)->bool {
+    let compact=query.to_ascii_lowercase().replace([' ', '-', '_'], "");
+    matches!(compact.as_str(),"github"|"githubprofile"|"githubusername"|"githubaccount"|"githubhandle"|"githuburl"|"ghprofile"|"ghusername")
+}
+
+fn github_answer(ctx:&Context, scope:Option<&str>)->anyhow::Result<String>{
+    let mut accounts=std::collections::BTreeMap::new();
+    for bucket in [scope.unwrap_or(""), ""] {
+        let rows=ctx.store.review_memory(bucket)?;
+        for row in rows.as_array().into_iter().flatten() {
+            if row["status"]!="active" || !(row["kind"]=="fact" || row["kind"]=="note") {continue}
+            let text=row["text"].as_str().unwrap_or_default().to_lowercase().replace("git hub","github");
+            if text.contains("expired") || text.contains("former") || text.contains("used to") {continue}
+            let mut name=None;
+            for prefix in ["github.com/","github username","github handle","github account","github profile","github is ","github:","gh profile"] {
+                if let Some((_,tail))=text.split_once(prefix) {
+                    let rest=tail.trim_start_matches([' ',':','=']);
+                    let rest=rest.strip_prefix("is ").unwrap_or(rest).trim_start_matches('@');
+                    let token=rest.split(|c:char|!c.is_ascii_alphanumeric() && c!='-').next().unwrap_or("");
+                    if !token.is_empty() && token.len()<=39 && !token.starts_with('-') && !token.ends_with('-')
+                        && !matches!(token,"is"|"unknown"|"https"|"http"|"was"|"not"|"my"|"the")
+                        && !rest[token.len()..].trim_matches([' ','.','/']).contains('/') {
+                        name=Some(token.to_string());
+                    }
+                    break;
+                }
+            }
+            if let Some(user)=name {accounts.insert(user,row["id"].as_str().unwrap_or_default().to_owned());}
+        }
+        if !accounts.is_empty() || bucket.is_empty(){break}
+    }
+    Ok(match accounts.len(){
+        0=>"I don't know your current GitHub profile.".into(),
+        1=>{let (user,id)=accounts.into_iter().next().unwrap(); format!("Your GitHub profile is https://github.com/{user} (source {id}).")},
+        _=>"I found conflicting GitHub accounts. Which username is current?".into(),
+    })
+}
+
+#[cfg(test)]
+mod review_tests {
+    use super::*;
+    #[test]
+    fn github_profile_is_scoped_current_and_unambiguous() {
+        let ctx=Context::for_test(&std::env::temp_dir());
+        for alias in ["git hub profile","GitHub username","GH profile","GitHub account"] {
+            assert!(github_query(alias));
+        }
+        ctx.store.add_saved_fact("personal","GitHub username is old-user",Some("alpha")).unwrap();
+        assert!(github_answer(&ctx,None).unwrap().contains("don't know"));
+        assert!(github_answer(&ctx,Some("beta")).unwrap().contains("don't know"));
+        ctx.store.update_saved_fact("personal","My GitHub profile is https://github.com/new-user").unwrap();
+        let active=github_answer(&ctx,Some("alpha")).unwrap();
+        assert!(active.contains("new-user") && active.contains("personal") && !active.contains("old-user"));
+        ctx.store.add_saved_fact("stale","GitHub username is old-user (expired)",Some("alpha")).unwrap();
+        assert_eq!(github_answer(&ctx,Some("alpha")).unwrap(),active);
+        ctx.store.add_saved_fact("conflict","GitHub handle @other",Some("alpha")).unwrap();
+        assert!(github_answer(&ctx,Some("alpha")).unwrap().contains("conflicting"));
     }
 }
