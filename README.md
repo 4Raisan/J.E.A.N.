@@ -1,16 +1,16 @@
 ![J.E.A.N. — Windows desktop companion for voice, memory and supervised tasks](docs/jean-banner.svg)
 
-[Windows downloads](https://github.com/4Raisan/J.E.A.N./releases/tag/v0.1.0-beta.3) · [Release notes](RELEASES.md) · [Architecture](docs/architecture.md) · [Security](docs/security.md) · [Build from source](#build-from-source)
+[Windows downloads](https://github.com/4Raisan/J.E.A.N./releases/tag/v0.1.0-beta.5) · [Release notes](RELEASES.md) · [Architecture](docs/architecture.md) · [Security](docs/security.md) · [Build from source](#build-from-source)
 
 # J.E.A.N. — The AI Companion
 
 J.E.A.N. is a Windows desktop assistant that takes requests by voice or text. It can inspect a workspace, run a saved workflow and check the result. A Rust supervisor manages permissions and records task outcomes. The desktop interface uses PyQt6.
 
-> **Beta 5** · The latest source preview includes verified learning and browser task checks. Windows installers remain available for Beta 3. See [release notes](RELEASES.md).
+> **Beta 5** is available as a Windows portable ZIP. The older Beta 3 installer predates schema 9. See the [Beta 5.1 upgrade and rollback guide](RELEASES.md#beta-51--safe-install-and-upgrade) before opening an existing profile.
 
 ## Try it on Windows
 
-1. Open the [Beta 3 downloads](https://github.com/4Raisan/J.E.A.N./releases/tag/v0.1.0-beta.3). Choose `setup.exe` for installation or `portable.exe` to extract and launch. Both filenames include the version.
+1. Download the [Beta 5 portable ZIP](https://github.com/4Raisan/J.E.A.N./releases/download/v0.1.0-beta.5/J.E.A.N.-0.1.0-beta.5-portable.zip), check its SHA256SUMS.txt on GitHub and extract the whole folder. Back up your database manually before running Beta 5.
 2. Allow time for the launcher to check dependencies. Some packages and speech models download during setup.
 3. Start **Open JEAN Desktop.cmd** and type **What time is it?** to try a local command. For a task, try **Show the top processes by CPU**.
 

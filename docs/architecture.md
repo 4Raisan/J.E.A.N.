@@ -18,7 +18,11 @@ For example, launching an editor can satisfy “Open the editor.” A request to
 
 ## What persists
 
-The default database is `%LOCALAPPDATA%\JEAN\jean.db`. SQLite uses WAL for storage and FTS5 for search. The [migration list](../crates/jean-store/src/migrations.rs) defines the schema.
+The default database is `%LOCALAPPDATA%\JEAN\jean.db`. SQLite uses WAL for storage and FTS5 for search. The [migration list](../crates/jean-store/src/migrations.rs) defines schema 9, introduced in Beta 5 for verified learning and quarantine. Older clients reject it.
+
+From Beta 5.1 the store reserves the SQLite writer lock, reads the version and snapshots an existing older database through a second read-only connection. SQLite online backup includes committed WAL pages. Integrity and version checks must pass before migrations run in one transaction. Failures include the backup path. Fresh and current databases skip the snapshot. See [offline rollback](../RELEASES.md#roll-back-a-database-upgrade).
+
+The Windows job builds the CLI and tray from the same checkout as the desktop. Both report the version in `tools/install/VERSION`. The ZIP and per-user installer share one staged payload. The smoke test compares extracted files and launches each twice with separate profiles.
 
 | Schema | Data added |
 | --- | --- |
