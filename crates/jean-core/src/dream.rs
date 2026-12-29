@@ -15,7 +15,6 @@ use jean_protocol::TaskState;
 use jean_store::{
     DreamCycleRecord, KnowledgeSkill, MemoryEpisode, MemoryLink, MemoryNote, MemoryNoteUpsert,
     NewKnowledgeSkill, NewMemoryEpisode, NewMemoryLink, NewMemoryNote, PlaybookRecord, SavedFact,
-    TaskFilter,
 };
 use serde::Deserialize;
 
@@ -567,6 +566,7 @@ pub fn recall_context(
     }
 
     recalled.skills.retain(|s| s.verified_successes > 0 && skill_goal_matches(query, &s.abstract_pattern));
+    bound_transfer(&mut recalled, scope, query);
     let _ = max_chars;
     Ok(recalled)
 }
@@ -605,7 +605,7 @@ pub fn recall_for_transfer(
             .search_knowledge_skills(&enriched, Some(target_domain), 6)
         {
             for sk in dom_hits {
-                if sk.verified_successes > 0 && tags_overlap_sufficient(&extract_intent_tags(goal), &sk.applicability_tags, &sk.domain) && seen_skill_ids.insert(sk.id.clone()) {
+                if sk.verified_successes > 0 && skill_goal_matches(goal, &sk.abstract_pattern) && seen_skill_ids.insert(sk.id.clone()) {
                     recalled.skills.push(sk);
                 }
             }
@@ -637,8 +637,44 @@ pub fn recall_for_transfer(
     );
     let query_tags = extract_intent_tags(goal);
     recalled.skills.retain(|s| s.domain == target_domain && s.verified_successes > 0 && skill_goal_matches(goal, &s.abstract_pattern)
-        && tags_overlap_sufficient(&query_tags, &s.applicability_tags, &s.domain));
+        && (query_tags.is_empty() || tags_overlap_sufficient(&query_tags, &s.applicability_tags, &s.domain)));
+    bound_transfer(&mut recalled, current_scope, goal);
     Ok(recalled)
+}
+
+// A cross-workspace hint can name a method, never the originating target,
+// personal account, path, arbitrary lesson text or step arguments.
+fn bound_transfer(recalled:&mut RecalledMemory,scope:Option<&str>,goal:&str) {
+    let here = scope.filter(|s| !s.is_empty()).unwrap_or("global");
+    for skill in &mut recalled.skills {
+        if serde_json::from_str::<Vec<String>>(&skill.source_scopes).unwrap_or_default() != [here]
+            || ["github.com/", "my github", "my email", "@"].iter().any(|word|skill.abstract_pattern.to_lowercase().contains(word)) {
+            skill.title = format!("Verified {} procedure", skill.domain);
+            let method = match skill.domain.as_str() {
+                "web" => "Inspect live controls, apply the requested change and compare the resulting page.",
+                "workspace" => "Resolve the target in this workspace and reopen the result to check its contents.",
+                _ => "Inspect the current target and verify its changed state independently.",
+            };
+            skill.abstract_pattern = format!("Goal: {goal} | {method}");
+            skill.verification_strategy = "Verify the new target independently".into();
+            skill.pitfalls.clear();
+            skill.source_scopes.clear();
+        }
+    }
+    for note in &mut recalled.transferred_notes {
+        note.text = "Recheck the current target before reusing a previous approach.".into();
+        note.scope.clear();
+    }
+    for pb in &mut recalled.transferred_playbooks {
+        pb.name = "verified-procedure".into();
+        pb.display_name = "Verified procedure".into();
+        pb.description = "Repeat only the verified method on the current target.".into();
+        pb.steps_json = "[]".into();
+        pb.previous_steps_json = None;
+        pb.parameters_json = "[]".into();
+        pb.triggers_json = "[]".into();
+        pb.scope.clear();
+    }
 }
 
 fn score_memory_note(note: &MemoryNote, fts_matched: bool, now_ms: i64) -> i64 {
@@ -708,7 +744,7 @@ fn spread_memory_graph(
                     if let Ok(Some(note)) = ctx.store.get_memory_note_by_id(other_id) {
                         if note.status == "active" && seen_note_ids.insert(note.id.clone()) {
                             let is_other_scope = !note.scope.is_empty()
-                                && current_scope.is_some_and(|cur| !cur.is_empty() && cur != note.scope);
+                                && current_scope.unwrap_or("") != note.scope;
                             if is_other_scope {
                                 recalled.transferred_notes.push(note);
                             } else {
@@ -774,17 +810,9 @@ pub fn record_task_reflection(
         })
         .unwrap_or_default();
 
-    let scope_marker = scope
-        .map(str::trim)
-        .filter(|s| !s.is_empty() && ctx.redactor.redact(s) == *s)
-        .map(str::to_owned)
-        .unwrap_or_else(|| {
-            if clean_target.is_empty() {
-                valid_dom.to_owned()
-            } else {
-                format!("{valid_dom}:{}", short_topic_slug(&clean_target))
-            }
-        });
+    let scope_marker = scope.map(str::trim).filter(|s| !s.is_empty())
+        .unwrap_or("global").to_owned();
+    if ctx.redactor.redact(&scope_marker) != scope_marker { return Ok(None); }
 
     let mut intent_tags = extract_intent_tags(&format!("{clean_goal} {clean_outcome}"));
     if !intent_tags.iter().any(|t| t == valid_dom) {
@@ -840,6 +868,7 @@ pub fn record_task_reflection(
     let abstract_pattern: String = format!("Goal: {clean_goal} | {pattern}").chars().take(900).collect();
 
     // Previously a transfer with a pitfall called two independent counter updates.
+    let write = ctx.store.learning_batch()?;
     let Some(outcome) = ctx.store.learn_skill(&NewKnowledgeSkill {
             id: new_id("ksk"),
             slug: slug.clone(),
@@ -884,20 +913,20 @@ pub fn record_task_reflection(
         salience: if recovered_from.is_some() { 84 } else { 74 },
         origin: "task_reflection".into(),
     };
-    if let Ok(upserted) = ctx.store.upsert_memory_note(&note_req) {
-        let note = match upserted {
+    {
+        let note = match ctx.store.upsert_memory_note(&note_req)? {
             MemoryNoteUpsert::Created(n)
             | MemoryNoteUpsert::Reinforced(n)
             | MemoryNoteUpsert::Superseded { current: n, .. } => n,
         };
-        let _ = ctx.store.add_memory_link(&NewMemoryLink {
+        ctx.store.add_memory_link(&NewMemoryLink {
             source_kind: "note".into(),
             source_id: note.id.clone(),
             target_kind: "skill".into(),
             target_id: saved_skill.id.clone(),
             relation: "generalizes".into(),
             weight: 82,
-        });
+        })?;
         if recovered_from.is_some() {
             if let Ok(recent_eps) = ctx.store.recent_episodes(scope, 12) {
                 if let Some(fail_ep) = recent_eps.iter().find(|e| {
@@ -924,6 +953,7 @@ pub fn record_task_reflection(
             }
         }
     }
+    write.commit()?;
     Ok(Some(saved_skill))
 }
 
@@ -944,6 +974,14 @@ fn skill_goal_matches(goal: &str, pattern: &str) -> bool {
     let Some(stored_goal) = pattern.strip_prefix("Goal: ").and_then(|p| p.split(" | ").next()) else { return false };
     let a = goal_terms(goal);
     let b = goal_terms(stored_goal);
+    let months = ["january","february","march","april","may","june","july","august","september","october","november","december"];
+    let month = |terms: &[String]| months.iter().position(|m| terms.iter().any(|t| t == m));
+    if matches!((month(&a),month(&b)), (Some(x),Some(y)) if x != y) {
+        return false;
+    }
+    for word in ["calendar","calculator"] {
+        if a.iter().any(|t| t == word) != b.iter().any(|t| t == word) { return false; }
+    }
     let hits = a.iter().filter(|t| b.contains(t)).count();
     let smaller = a.len().min(b.len());
     smaller > 0 && hits * 3 >= smaller * 2 && (hits >= 2 || (a.len() == 1 && b.len() == 1))
@@ -979,13 +1017,11 @@ pub fn dream(
 ) -> Result<DreamReport> {
     let now = jean_store::now_ms();
     let clean_scope = scope.map(str::trim).unwrap_or("");
-    // Task rows do not carry scope. Never attribute global history to a
-    // workspace just because it happened to run the next dream.
-    let tasks = if clean_scope.is_empty() {
-        ctx.store.list_tasks(TaskFilter::All, 50)?
-    } else {
-        Vec::new()
-    };
+    let cycle_id = new_id("drm");
+    let batch = ctx.store.learning_batch()?;
+    // The queue is the set of eligible tasks without an episode. Old rows
+    // remain eligible across restarts, even under continuous new traffic.
+    let tasks = ctx.store.pending_dream_tasks(clean_scope)?;
     let mut tasks_scanned = 0i64;
     let mut task_success_groups: BTreeMap<(String, Option<String>), Vec<String>> = BTreeMap::new();
     let mut task_failure_groups: BTreeMap<String, Vec<String>> = BTreeMap::new();
@@ -1016,7 +1052,7 @@ pub fn dream(
                 } else {
                     format!("Completed task: {goal} — {detail}")
                 };
-                let _ = observe_episode(
+                observe_episode(
                     ctx,
                     "task_success",
                     scope,
@@ -1024,7 +1060,7 @@ pub fn dream(
                     task.tool_id.as_deref().unwrap_or("task"),
                     65,
                     Some(&task.id),
-                );
+                )?;
             }
             TaskState::Failed => {
                 let summary = if detail.is_empty() {
@@ -1032,7 +1068,7 @@ pub fn dream(
                 } else {
                     format!("Task failed: {goal} — {detail}")
                 };
-                let _ = observe_episode(
+                observe_episode(
                     ctx,
                     "task_failure",
                     scope,
@@ -1040,7 +1076,7 @@ pub fn dream(
                     task.tool_id.as_deref().unwrap_or("task"),
                     70,
                     Some(&task.id),
-                );
+                )?;
             }
             _ => {}
         }
@@ -1058,6 +1094,12 @@ pub fn dream(
 
     let mut seen_runs = BTreeSet::new();
     for ep in &episodes {
+        let reason = match ep.kind.as_str() {
+            "task_success" => "Checked stored task outcome and distinct-run evidence",
+            "task_failure" => "Reviewed failure without success credit",
+            _ => "Reviewed for durable notes without execution credit",
+        };
+        ctx.store.dream_decision(&ep.id, &cycle_id, reason)?;
         if matches!(
             ep.kind.as_str(),
             "conversation" | "correction" | "preference_signal" | "observation"
@@ -1091,7 +1133,10 @@ pub fn dream(
         let Some(task) = ctx.store.task(id)? else { continue };
         if ep.kind == "task_success" && task.state == TaskState::Succeeded
             && task.outcome.as_deref() == Some("proven") && seen_runs.insert(id) {
-            task_success_groups.entry((task.goal, task.tool_id)).or_default().push(id.to_owned());
+            let ids = ctx.store.matching_runs(&task, clean_scope)?;
+            if ids.len() >= 2 {
+                task_success_groups.insert((task.goal, task.tool_id), ids);
+            }
         } else if ep.kind == "task_failure" && task.state == TaskState::Failed && seen_runs.insert(id) {
             let Some(detail) = task.outcome_detail.as_deref().filter(|d| goal_terms(d).len() >= 3) else { continue };
             let tool = task.tool_id.as_deref().unwrap_or("task");
@@ -1121,8 +1166,8 @@ pub fn dream(
             salience: 75,
             origin: "dream_consolidation".into(),
         };
-        if let Ok(res) = ctx.store.upsert_memory_note(&note) {
-            match res {
+        {
+            match ctx.store.upsert_memory_note(&note)? {
                 MemoryNoteUpsert::Created(n) => {
                     notes_created += 1;
                     updated_notes.push(n);
@@ -1171,7 +1216,10 @@ pub fn dream(
         }
     }
 
-    // Keep original scoped notes intact. Transfer is a read-time operation.
+    let ep_ids: Vec<String> = episodes.iter().map(|e| e.id.clone()).collect();
+    ctx.store.mark_episodes_consolidated(&ep_ids)?;
+    batch.commit()?;
+    // Never hold the SQLite writer while waiting for an optional model.
     // Similar text alone must never supersede a distinct fact.
 
     // Phase 4: Optional model-assisted deep dreaming (read-only JSON synthesis).
@@ -1255,10 +1303,6 @@ pub fn dream(
     let (_decayed, archived) = ctx.store.decay_stale_memory_notes(stale_before, 8, 15)?;
     let notes_archived = archived as i64;
 
-    // Leave every other workspace pending for its own cycle.
-    let ep_ids: Vec<String> = episodes.iter().map(|e| e.id.clone()).collect();
-    let _ = ctx.store.mark_episodes_consolidated(&ep_ids)?;
-
     // Ensure FTS5 index consistency.
     if let Ok(report) = ctx.store.history_index_report() {
         if !report.is_consistent() {
@@ -1280,7 +1324,7 @@ pub fn dream(
     };
 
     let cycle = DreamCycleRecord {
-        id: new_id("drm"),
+        id: cycle_id,
         mode,
         scope: clean_scope.to_owned(),
         episodes_scanned,
@@ -2078,6 +2122,35 @@ mod tests {
     }
 
     #[test]
+    fn separated_runs_survive_batch_limits_and_rollbacks() {
+        let (ctx, dir) = temp_ctx("separate-runs");
+        let cancel = AtomicBool::new(false);
+        let goal = "Filter dynamic product catalog and extract rows";
+        verified_run(&ctx,"run-one",goal);
+        let first = dream(&ctx,None,None,&cancel).unwrap();
+        assert!(first.updated_skills.is_empty());
+        for i in 0..51 {
+            verified_run(&ctx,&format!("extra-{i}"),&format!("Review unrelated folder {i}"));
+        }
+        let page = dream(&ctx,None,None,&cancel).unwrap();
+        assert_eq!(page.cycle.tasks_scanned,50);
+        verified_run(&ctx,"run-two",goal);
+        {
+            let _interrupted = ctx.store.learning_batch().unwrap();
+            let next = dream(&ctx,None,None,&cancel).unwrap();
+            assert_eq!(next.cycle.tasks_scanned,2);
+            assert_eq!(next.updated_skills[0].verified_successes,2);
+        }
+        let retried = dream(&ctx,None,None,&cancel).unwrap();
+        assert_eq!(retried.cycle.tasks_scanned,2);
+        assert_eq!(retried.updated_skills[0].verified_successes,2);
+        assert!(!skill_goal_matches("Open calendar","Goal: Open Calculator | launch"));
+        assert!(!skill_goal_matches("Download April supplier invoice","Goal: Download May supplier invoice | export"));
+        drop(ctx);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn dreaming_learns_from_verified_runs_without_false_recovery_or_repeat_credit() {
         let (ctx, dir) = temp_ctx("learning-benchmark");
         observe_episode(&ctx, "task_failure", None, "Calendar synchronization failed", "manual", 70, None).unwrap();
@@ -2183,6 +2256,8 @@ mod tests {
         );
         let prompt_block = recalled.render_transfer_prompt_block(1800);
         assert!(prompt_block.contains("TRANSFERRED KNOWLEDGE HINTS"));
+        assert!(!prompt_block.contains("site-alpha.test"));
+        assert!(!prompt_block.contains("#filter"));
 
         // 4) Record a second transfer of the same pattern in site-beta & verify transfer_count increments
         let transferred_skill = record_task_reflection(
