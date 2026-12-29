@@ -519,8 +519,8 @@ fn route(
         jean_core::solver::TaskStrategy::DirectSteps { rationale, steps } => {
             println!("strategy: {rationale}");
             let started = Instant::now();
-            let (code, summary) = crate::playbook::execute_steps(
-                ctx,
+            let (code, summary, run_id, proven) = crate::playbook::execute_run(
+                ctx, goal, scope.as_deref(), None, None,
                 &steps,
                 workspace_path.as_deref(),
                 prompt,
@@ -538,34 +538,10 @@ fn route(
                     Err(error) => println!("note: not saved ({error})"),
                 }
             }
-            if code == ExitCode::SUCCESS {
-                let _ = jean_core::dream::observe_episode(
-                    ctx,
-                    "task_success",
-                    scope.as_deref(),
-                    &format!("Solved new task '{goal}': {summary}"),
-                    "solver,direct",
-                    72,
-                    None,
-                );
-                let _ = jean_core::playbooks::learn_from_verified_task(
-                    ctx,
-                    goal,
-                    scope.as_deref(),
-                    &steps,
-                    None,
-                    elapsed_ms,
-                );
-            } else {
-                let _ = jean_core::dream::observe_episode(
-                    ctx,
-                    "task_failure",
-                    scope.as_deref(),
-                    &format!("Direct task '{goal}' ended: {summary}"),
-                    "solver,direct",
-                    68,
-                    None,
-                );
+            if proven {
+                jean_core::playbooks::learn_from_verified_task(
+                    ctx, goal, scope.as_deref(), &steps, Some(&run_id), elapsed_ms,
+                )?;
             }
             Ok(code)
         }

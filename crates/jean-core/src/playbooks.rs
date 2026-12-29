@@ -440,6 +440,7 @@ pub fn learn_from_verified_task(
         .chars()
         .take(480)
         .collect();
+    let batch = ctx.store.learning_batch()?;
     let saved = save_typed_playbook(
         ctx,
         &name,
@@ -470,7 +471,8 @@ pub fn learn_from_verified_task(
         verify_hint,
         scope,
         task_id,
-    );
+    )?;
+    batch.commit()?;
     Ok(Some(saved))
 }
 

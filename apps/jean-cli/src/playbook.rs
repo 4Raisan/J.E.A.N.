@@ -58,6 +58,9 @@ pub enum Playbook {
         /// Parameter bindings in `key=value` format.
         #[arg(long = "param")]
         params: Vec<String>,
+        /// Repeat the same logical run without creating another success credit.
+        #[arg(long)]
+        retry_of: Option<String>,
         #[arg(long)]
         workspace: Option<PathBuf>,
     },
@@ -168,6 +171,7 @@ pub fn run_command(ctx: &mut Context, command: Playbook) -> anyhow::Result<ExitC
         Playbook::Run {
             name,
             params,
+            retry_of,
             workspace,
         } => {
             let pb = ctx
@@ -184,7 +188,8 @@ pub fn run_command(ctx: &mut Context, command: Playbook) -> anyhow::Result<ExitC
             let steps = bind_steps(&pb, &bindings)?;
             let mut prompt = ConsolePrompt::new(&ctx.config.policy);
             let cancel = CancelFlag::new();
-            execute_playbook(
+            execute_playbook_attempt(
+                retry_of.as_deref(),
                 ctx,
                 &pb,
                 &steps,
@@ -267,66 +272,88 @@ pub(crate) fn execute_playbook(
     prompt: &mut dyn Prompter,
     cancel: &CancelFlag,
 ) -> anyhow::Result<ExitCode> {
-    let started = Instant::now();
+    execute_playbook_attempt(None,ctx,record,steps,workspace,prompt,cancel)
+}
+
+fn execute_playbook_attempt(
+    retry_of: Option<&str>,
+    ctx: &mut Context,
+    record: &jean_store::PlaybookRecord,
+    steps: &[PlaybookStep],
+    workspace: Option<&Path>,
+    prompt: &mut dyn Prompter,
+    cancel: &CancelFlag,
+) -> anyhow::Result<ExitCode> {
+    let scope=workspace.map(jean_protocol::admission::scope_for_path);
+    let scope=scope.as_deref().or_else(|| (!record.scope.is_empty()).then_some(record.scope.as_str()));
     println!("playbook: {} (v{})", terminal(&record.name), record.version);
-    let outcome = execute_steps(ctx, steps, workspace, prompt, cancel);
-    let elapsed_ms = started.elapsed().as_millis() as i64;
-    match outcome {
-        Ok((code, summary)) => {
-            let label = if code == ExitCode::SUCCESS {
-                "verified_success"
-            } else if code == ExitCode::from(130) {
-                "cancelled"
-            } else if code == ExitCode::from(3) || code == ExitCode::from(4) {
-                "uncertain"
-            } else {
-                "failed"
-            };
-            let _ = ctx
-                .store
-                .record_playbook_run(&record.id, None, label, elapsed_ms, &summary);
-            let _ = jean_core::dream::observe_episode(
-                ctx,
-                if code == ExitCode::SUCCESS {
-                    "task_success"
-                } else {
-                    "task_failure"
-                },
-                workspace.map(|p| p.to_string_lossy()).as_deref(),
-                &format!("Playbook {} ({label}): {summary}", record.name),
-                &format!("playbook,{}", record.name),
-                if code == ExitCode::SUCCESS { 70 } else { 75 },
-                None,
-            );
-            Ok(code)
+    let (code, _, _, _) = execute_run(
+        ctx, &record.display_name, scope, Some(record), retry_of, steps, workspace, prompt, cancel,
+    )?;
+    Ok(code)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn execute_run(
+    ctx: &mut Context, goal: &str, scope: Option<&str>, book: Option<&jean_store::PlaybookRecord>, retry_of: Option<&str>,
+    steps: &[PlaybookStep], workspace: Option<&Path>, prompt: &mut dyn Prompter, cancel: &CancelFlag,
+) -> anyhow::Result<(ExitCode, String, String, bool)> {
+    let started = Instant::now();
+    let id = jean_protocol::ipc::new_task_id();
+    let targets: Vec<_> = steps.iter().map(|step| {
+        let check = match step {
+            PlaybookStep::LaunchApp { expect_window:true, .. } => "window",
+            PlaybookStep::LocateFile { .. } => "file-match",
+            PlaybookStep::InspectProcess { .. } => "process-snapshot",
+            PlaybookStep::Browser { verify_video:true, .. } => "playback",
+            PlaybookStep::Browser { expect_non_empty:Some(_), .. } => "browser-content",
+            PlaybookStep::OpenUrl { .. } => "browser-url",
+            _ => "unverified",
+        };
+        (ctx.redactor.redact(&describe_step(step)),check.to_owned())
+    }).collect();
+    let task = jean_store::TaskRecord::new(id.clone(), ctx.redactor.redact(goal),
+        Some(book.map(|b|format!("playbook.{}.v{}",b.id,b.version)).unwrap_or_else(||"solver.direct".into())),
+        "{}".into());
+    ctx.store.begin_learning_run(&task,scope.unwrap_or(""),&targets,book.map(|b|b.version),retry_of)?;
+    println!("run: {id}");
+    let result = execute_steps(ctx, steps, workspace, prompt, cancel, &id);
+    let (code,summary) = match result {
+        Ok(pair) => pair,
+        Err(e) => {
+            let reason = ctx.redactor.redact(&e.to_string());
+            ctx.store.finish_learning_run(&id,false,&reason)?;
+            if let Some(pb)=book { ctx.store.record_playbook_run(&pb.id,Some(&id),"failed",0,&reason)?; }
+            return Err(e);
         }
-        Err(err) => {
-            let reason = ctx.redactor.redact(&err.to_string());
-            let _ = ctx
-                .store
-                .record_playbook_run(&record.id, None, "failed", elapsed_ms, &reason);
-            let _ = jean_core::dream::observe_episode(
-                ctx,
-                "task_failure",
-                workspace.map(|p| p.to_string_lossy()).as_deref(),
-                &format!("Playbook {} failed: {reason}", record.name),
-                &format!("playbook,{}", record.name),
-                75,
-                None,
-            );
-            Err(err)
-        }
+    };
+    let batch = ctx.store.learning_batch()?;
+    let detail = ctx.redactor.redact(&summary);
+    let proven = ctx.store.finish_learning_run(&id,code==ExitCode::SUCCESS,&detail)?;
+    jean_core::dream::observe_episode(ctx, if proven {"task_success"} else if code==ExitCode::SUCCESS {
+        "observation"
+    } else {"task_failure"}, scope, &format!("{}: {detail}",task.goal), "execution", 70, Some(&id))?;
+    if let Some(record)=book {
+        let label = if proven { "verified_success" } else if code == ExitCode::from(130) {
+            "cancelled"
+        } else if code == ExitCode::SUCCESS || code == ExitCode::from(3) || code == ExitCode::from(4) {
+            "uncertain"
+        } else { "failed" };
+        ctx.store.record_playbook_run(&record.id,Some(&id),label,started.elapsed().as_millis() as i64,&detail)?;
     }
+    batch.commit()?;
+    Ok((code,summary,id,proven))
 }
 
 /// Execute a typed list of `PlaybookStep`s sequentially, stopping on the first
 /// unverified/failed/denied/cancelled step.
-pub(crate) fn execute_steps(
+fn execute_steps(
     ctx: &mut Context,
     steps: &[PlaybookStep],
     workspace: Option<&Path>,
     prompt: &mut dyn Prompter,
     cancel: &CancelFlag,
+    run_id: &str,
 ) -> anyhow::Result<(ExitCode, String)> {
     let mut summaries = Vec::new();
     for (idx, step) in steps.iter().enumerate() {
@@ -350,6 +377,9 @@ pub(crate) fn execute_steps(
                 } else {
                     println!("result: {}\n{}", report.state, report.verdict.detail());
                 }
+                let checked = matches!(step, PlaybookStep::LaunchApp { expect_window:true, .. }
+                    | PlaybookStep::LocateFile { .. } | PlaybookStep::InspectProcess { .. });
+                ctx.store.check_learning_step(run_id,idx,&report.task_id,checked && report.verdict.is_proven())?;
                 let exit = report.exit_status();
                 summaries.push(format!("{tool}: {}", report.verdict.detail()));
                 if exit != 0 {
@@ -370,6 +400,9 @@ pub(crate) fn execute_steps(
                 });
                 let report = jean_core::intent::execute(ctx, &intent, prompt)?;
                 println!("result: {}", report.verdict.detail());
+                let checked = matches!(step, PlaybookStep::LaunchApp { expect_window:true, .. }
+                    | PlaybookStep::LocateFile { .. } | PlaybookStep::InspectProcess { .. });
+                ctx.store.check_learning_step(run_id,idx,&report.task_id,checked && report.verdict.is_proven())?;
                 let exit = report.exit_status();
                 summaries.push(format!("launch {app}: {}", report.verdict.detail()));
                 if exit != 0 {
@@ -413,6 +446,9 @@ pub(crate) fn execute_steps(
                     println!("result: {}", report.verdict.detail());
                     summaries.push(report.verdict.detail().to_owned());
                 }
+                let checked = matches!(step, PlaybookStep::LaunchApp { expect_window:true, .. }
+                    | PlaybookStep::LocateFile { .. } | PlaybookStep::InspectProcess { .. });
+                ctx.store.check_learning_step(run_id,idx,&report.task_id,checked && report.verdict.is_proven())?;
                 let exit = report.exit_status();
                 if exit != 0 {
                     return Ok((ExitCode::from(exit as u8), summaries.join("; ")));
@@ -433,6 +469,9 @@ pub(crate) fn execute_steps(
                 });
                 let report = jean_core::intent::execute(ctx, &intent, prompt)?;
                 println!("result: {}", report.verdict.detail());
+                let checked = matches!(step, PlaybookStep::LaunchApp { expect_window:true, .. }
+                    | PlaybookStep::LocateFile { .. } | PlaybookStep::InspectProcess { .. });
+                ctx.store.check_learning_step(run_id,idx,&report.task_id,checked && report.verdict.is_proven())?;
                 let exit = report.exit_status();
                 summaries.push(report.verdict.detail().to_owned());
                 if exit != 0 {
@@ -505,6 +544,9 @@ pub(crate) fn execute_steps(
                     println!("reason: {}", report.verdict.detail());
                     summaries.push(report.verdict.detail().to_owned());
                 }
+                let checked = matches!(step, PlaybookStep::Browser { verify_video:true, .. }
+                    | PlaybookStep::Browser { expect_non_empty:Some(_), .. } | PlaybookStep::OpenUrl { .. });
+                ctx.store.check_learning_step(run_id,idx,&report.task_id,checked && report.verdict.is_proven())?;
                 let exit = crate::phase3::browser_exit(&report);
                 if exit != 0 {
                     return Ok((ExitCode::from(exit as u8), summaries.join("; ")));
@@ -531,6 +573,9 @@ pub(crate) fn execute_steps(
                     },
                     prompt,
                 )?;
+                let checked = matches!(step, PlaybookStep::Browser { verify_video:true, .. }
+                    | PlaybookStep::Browser { expect_non_empty:Some(_), .. } | PlaybookStep::OpenUrl { .. });
+                ctx.store.check_learning_step(run_id,idx,&report.task_id,checked && report.verdict.is_proven())?;
                 let exit = crate::phase3::browser_exit(&report);
                 println!("result: opened {url} ({})", report.verdict.detail());
                 summaries.push(format!("opened {url}"));
@@ -562,6 +607,9 @@ pub(crate) fn execute_steps(
                     expect_window: false,
                 });
                 let report = jean_core::intent::execute(ctx, &intent, prompt)?;
+                let checked = matches!(step, PlaybookStep::LaunchApp { expect_window:true, .. }
+                    | PlaybookStep::LocateFile { .. } | PlaybookStep::InspectProcess { .. });
+                ctx.store.check_learning_step(run_id,idx,&report.task_id,checked && report.verdict.is_proven())?;
                 let exit = report.exit_status();
                 println!("result: {}", report.verdict.detail());
                 summaries.push(report.verdict.detail().to_owned());
