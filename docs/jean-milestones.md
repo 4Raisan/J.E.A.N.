@@ -1,23 +1,21 @@
 # JEAN after Beta 5
 
-Planning baseline · 29 December 2026 · main at 8bc3679
+Original planning baseline · 29 December 2026 · 8bc3679. Updated 30 December after the learning evaluation.
 
 ## What to ship next
 
-Ship a packaging and recovery patch first. Make Beta 6 the release where users can inspect why JEAN learned something and measure whether that helps on a different task. Follow with voice recovery, action verification and a Windows release candidate. Keep Smart mode and wake enabled on first launch. Preserve explicit user changes to settings.
-
-These are proposed targets for one developer, with access to a Windows test machine. Estimates exclude provider outages and signing lead time. Each milestone can ship independently once its acceptance criteria pass. The release candidate depends on all preceding milestones.
+Beta 5.1 and the combined Beta 6 and 6.1 work are in source. Beta 5 remains the published preview. The next implementations are **Beta 7 voice recovery** and **Beta 8 verified actions and safe resume**. Follow the [implementation and test plan](jean-beta-7-8.md) for sequencing, gates, recovery and Windows validation. The earlier milestone descriptions below record the original scope.
 
 | Order | Deliverable | Effort | Depends on | Main owner |
 |---|---|---:|---|---|
 | 1 | Beta 5.1 · Safe install and upgrade | 3–5 days | Beta 5 | Packaging and storage |
 | 2 | Beta 6 · Reliable task evidence | 5–8 days | 1 | Rust core and store |
 | 3 | Beta 6.1 · Memory review and learning evaluation | 4–6 days | 2 | Desktop and evaluation |
-| 4 | Beta 7 · Recover interrupted voice turns | 4–6 days | 1 | Desktop audio |
-| 5 | Beta 8 · Verify actions and resume safely | 6–9 days | 2 | Browser, desktop and policy |
+| 4 | Beta 7 · Recover interrupted voice turns | 5–8 days | 1, 3 | Desktop audio |
+| 5 | Beta 8 · Verify actions and resume safely | 8–12 days | 2–4 | Browser, desktop and policy |
 | 6 | Release candidate · Windows validation | 4–6 days | 1–5 | Release engineering |
 
-Total estimate is 26–40 developer days. Re-estimate after the first migration rehearsal and the first live model benchmark.
+Remaining estimate for one Windows developer is 17–26 working days including candidate validation. Excludes provider outages and signing lead time. No automatic publication.
 
 ## 1. Beta 5.1 · Safe install and upgrade
 
@@ -80,6 +78,6 @@ Follow the [combined Beta 6 and 6.1 plan](jean-beta-6-combined.md) for one imple
 - Block release for data loss, cross-workspace disclosure, unauthorized effects, false proof or duplicate external writes. Target at least 90% verified completion on supported positive scenarios. Count a correct refusal separately.
 - Publish the installer, portable archive, versioned migration guide, evaluation report, known limitations and rollback instructions together. Rehearse replacing a bad build while keeping the user's profile intact.
 
-## First implementation sequence
+## Next implementation
 
-Begin with the download links and version metadata, then make the Windows package reproducible. Complete the backup and restore rehearsal before changing storage again. The first learning changes should reproduce the missing task ID and skipped scope cases, then fix them and rerun the same cases. Capture the recall-only baseline before changing retrieval ranking or adding providers.
+Start by reproducing the Live timeout with a disposable clip. Record the timing baseline before changing turn ownership. See [Beta 7 steps and gates](jean-beta-7-8.md).
