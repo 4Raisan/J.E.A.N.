@@ -1,6 +1,8 @@
 # JEAN learning evaluation · Beta 6 and 6.1
 
-**Decision.** Keep automatic promotion conservative. The initial evaluation failed one control on all three repetitions. The corrective rerun passed the controls but did not improve on recall alone. This evidence does not justify claiming that dreaming makes the assistant more effective.
+[Follow-up live planner comparison, regression diagnosis and results](LIVE.md)
+
+**Original decision.** Keep automatic promotion conservative. The initial evaluation failed one control on all three repetitions. The corrective rerun passed the controls but did not improve on recall alone. This evidence does not justify claiming that dreaming makes the assistant more effective.
 
 ## What ran
 
