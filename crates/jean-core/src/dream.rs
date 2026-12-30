@@ -1897,6 +1897,11 @@ pub(crate) fn extract_intent_tags(query: &str) -> Vec<String> {
 }
 
 fn infer_domain_from_tags(tags: &str, summary: &str) -> &'static str {
+    // The executing tool is stronger evidence than nouns in a file's topic.
+    // For example, a Windows packaging review need not involve UI automation.
+    if tags.starts_with("workspace.") {
+        return "workspace";
+    }
     let combined = format!("{tags} {summary}").to_ascii_lowercase();
     if combined.contains("web") || combined.contains("browser") || combined.contains("http") || combined.contains("youtube") || combined.contains("bing") {
         "web"
@@ -2264,6 +2269,15 @@ mod tests {
             .is_empty());
         drop(ctx);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn workspace_tool_takes_precedence_over_topic_words() {
+        for tool in ["workspace.goal", "workspace.file"] {
+            assert_eq!(infer_domain_from_tags(tool, "Inspect Windows workflow triggers"), "workspace");
+            assert_eq!(infer_domain_from_tags(tool, "Edit browser documentation"), "workspace");
+        }
+        assert_eq!(infer_domain_from_tags("", "Inspect browser tabs"), "web");
     }
 
     #[test]
